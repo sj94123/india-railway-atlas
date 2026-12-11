@@ -1,7 +1,23 @@
 """Extract OSM railway ways and stations into static, spatially partitioned JSON."""
-import osmium, json, math, pathlib, collections, datetime, sys
-out=pathlib.Path("data")
-out.mkdir(exist_ok=True)
+import osmium, json, math, pathlib, collections, datetime, sys, argparse, copy
+parser=argparse.ArgumentParser()
+parser.add_argument("input")
+parser.add_argument("--topology-v2", action="store_true")
+parser.add_argument("--output", type=pathlib.Path)
+parser.add_argument("--fixture", action="store_true", help="Allow small isolated prototype fixtures only")
+args=parser.parse_args()
+# Prototype output is never written into the committed legacy snapshot.
+if args.topology_v2:
+    if args.output is None or args.output.resolve().is_relative_to(pathlib.Path("data").resolve()):
+        parser.error("v2 prototype requires an isolated --output outside data/")
+    out=args.output
+    if out.exists() and (not out.is_dir() or any(out.iterdir())):
+        parser.error("v2 prototype output must be empty")
+else:
+    if args.output is not None or args.fixture:
+        parser.error("isolated output and fixture mode require --topology-v2")
+    out=pathlib.Path("data")
+out.mkdir(parents=True,exist_ok=True)
 tiles=collections.defaultdict(list)
 stations=[]
 station_sources=collections.Counter()
@@ -9,8 +25,34 @@ invalid_stations=collections.Counter()
 old_stations_path=out/'stations.json'
 previous_stations=json.loads(old_stations_path.read_text()) if old_stations_path.exists() else []
 counts=collections.Counter()
+topology_audit=collections.Counter()
 def tags(t):
-    return {k:t[k] for k in ("name","ref","railway:ref","railway","tracks","gauge","electrified","voltage","frequency","maxspeed","service","construction","proposed","construction:railway","proposed:railway","usage","station","public_transport","network","operator","name:en","railway:station_category") if k in t}
+    keys=("name","ref","railway:ref","railway","tracks","gauge","electrified","voltage","frequency","maxspeed","service","construction","proposed","construction:railway","proposed:railway","usage","station","public_transport","network","operator","name:en","railway:station_category")
+    if args.topology_v2:
+        keys+=("bridge","tunnel","layer","disused","abandoned","disused:railway","abandoned:railway")
+    return {k:t[k] for k in keys if k in t}
+
+def vertex_runs(nodes):
+    """Keep original indices; invalid locations terminate a run, never bridge a gap."""
+    run=[]
+    previous_valid=False
+    for i,n in enumerate(nodes):
+        valid=n.location.valid() and n.ref>0
+        if valid:
+            lat,lon=n.location.lat,n.location.lon
+            valid=math.isfinite(lat) and math.isfinite(lon) and -90<=lat<=90 and -180<=lon<=180
+        if i and not (valid and previous_valid):
+            topology_audit["dropped_edges"]+=1
+        previous_valid=valid
+        if not valid:
+            topology_audit["invalid_vertices"]+=1
+            if len(run)>=2:yield run
+            elif run:topology_audit["singleton_runs"]+=1
+            run=[]
+            continue
+        run.append({"lat":round(lat,6),"lon":round(lon,6),"nodeId":str(n.ref),"vertexIndex":i})
+    if len(run)>=2:yield run
+    elif run:topology_audit["singleton_runs"]+=1
 class Rails(osmium.SimpleHandler):
     def node(self,n):
         if n.tags.get("railway") in ("station","halt"):
@@ -22,8 +64,25 @@ class Rails(osmium.SimpleHandler):
     def way(self,w):
         t=w.tags
         if t.get("railway") in ("station","halt"):return
-        if t.get("railway") not in ("rail","narrow_gauge","construction","proposed","disused","abandoned") and not (t.get("construction:railway") or t.get("proposed:railway")):return
-        if t.get("service") in ("siding","spur","yard","crossover"):return
+        lifecycle=("construction:railway","proposed:railway")
+        if args.topology_v2:lifecycle+=("disused:railway","abandoned:railway")
+        if t.get("railway") not in ("rail","narrow_gauge","construction","proposed","disused","abandoned") and not any(t.get(k) for k in lifecycle):return
+        excluded=("siding","spur","yard") if args.topology_v2 else ("siding","spur","yard","crossover")
+        if t.get("service") in excluded:return
+        if args.topology_v2:
+            before=topology_audit["invalid_vertices"]
+            runs=list(vertex_runs(w.nodes))
+            topology_audit["source_ways"]+=1
+            if topology_audit["invalid_vertices"]>before:topology_audit["affected_ways"]+=1
+            if not runs:topology_audit["ways_without_runs"]+=1
+            for g in runs:
+                f={"id":w.id,"run":g[0]["vertexIndex"],"type":"way","tags":tags(t),"geometry":g}
+                for y in range(math.floor(min(p["lat"] for p in g)),math.floor(max(p["lat"] for p in g))+1):
+                    for x in range(math.floor(min(p["lon"] for p in g)),math.floor(max(p["lon"] for p in g))+1):
+                        tiles[f"{y}_{x}"].append(f)
+                counts[t.get("railway","lifecycle")]+=1
+                topology_audit["emitted_runs"]+=1
+            return
         p=[(round(n.lat,6),round(n.lon,6)) for n in w.nodes if n.location.valid()]
         if len(p)<2:return
         f={"id":w.id,"type":"way","tags":tags(t),"geometry":[{"lat":a,"lon":b} for a,b in p]}
@@ -46,16 +105,17 @@ class Rails(osmium.SimpleHandler):
         p=max(rings,key=len)
         station_sources[kind]+=1
         stations.append({"id":"osm-"+kind+"-"+str(a.orig_id()),"lat":round(sum(y for y,x in p)/len(p),6),"lon":round(sum(x for y,x in p)/len(p),6),"tags":tags(a.tags),"osm_type":kind})
-Rails().apply_file(sys.argv[1],locations=True,idx="flex_mem")
+Rails().apply_file(str(args.input),locations=True,idx="flex_mem")
 def write(path,obj):
     path.write_text(json.dumps(obj,separators=(",",":"),ensure_ascii=False),encoding="utf-8")
-if sum(counts.values())<10000 or len(stations)<1000:raise SystemExit("Incomplete extract: refuse to publish")
+if not args.fixture and (sum(counts.values())<10000 or len(stations)<1000):raise SystemExit("Incomplete extract: refuse to publish")
 for key,features in tiles.items():write(out/(key+".json"),features)
 # Merge only close representations of the same coded station; keep distant conflicts.
 dedup=[]
 by_code=collections.defaultdict(list)
 recovered=[]
 duplicates=[]
+raw_records={str(s["id"]):copy.deepcopy(s) for s in stations} if args.topology_v2 else {}
 def code(s):
     return (s["tags"].get("railway:ref") or s["tags"].get("ref") or "").strip().upper()
 def metro(s):
@@ -65,8 +125,13 @@ for s in sorted(stations,key=lambda s:(not bool(code(s)),s.get("osm_type")!="nod
     matches=[q for q in by_code[c] if c and metro(s)==metro(q) and abs(s["lat"]-q["lat"])<.005 and abs(s["lon"]-q["lon"])<.005]
     if matches:
         q=matches[0]
+        evidence={"kept":q["id"],"removed":s["id"],"code":c}
+        if args.topology_v2:
+            evidence.update(kept_raw=raw_records[str(q["id"])],removed_raw=raw_records[str(s["id"])],
+                kept_before_merge=copy.deepcopy(q),
+                conflicting_tags={k:{"kept":q["tags"][k],"removed":v} for k,v in s["tags"].items() if k in q["tags"] and q["tags"][k]!=v})
         for k,v in s["tags"].items():q["tags"].setdefault(k,v)
-        duplicates.append({"kept":q["id"],"removed":s["id"],"code":c})
+        duplicates.append(evidence)
         continue
     dedup.append(s)
     if c:by_code[c].append(s)
@@ -78,5 +143,9 @@ audit={"generated":datetime.datetime.now(datetime.timezone.utc).isoformat(),"pre
 write(out/"station-audit.json",audit)
 write(out/"stations.json",stations)
 print("Station audit:",json.dumps({k:v for k,v in audit.items() if k in ("previous_records","raw_station_sources","invalid_locations","final_records")}),"Area records retained:",len(recovered),"Ambiguous codes:",len(audit["ambiguous_codes"]))
-write(out/"manifest.json",{"source":"Geofabrik India OpenStreetMap extract","license":"ODbL-1.0","generated":datetime.datetime.now(datetime.timezone.utc).isoformat(),"cells":sorted(tiles),"stations":len(stations),"ways":dict(counts)})
+manifest={"source":"Geofabrik India OpenStreetMap extract","license":"ODbL-1.0","generated":datetime.datetime.now(datetime.timezone.utc).isoformat(),"cells":sorted(tiles),"stations":len(stations),"ways":dict(counts)}
+if args.topology_v2:
+    manifest.update(topologySchemaVersion=2,topologyAudit=dict(topology_audit),prototype=True,fixture=args.fixture)
+    if args.fixture:manifest["source"]="Synthetic test fixture (not railway data)"
+write(out/"manifest.json",manifest)
 print("Rail ways:",sum(counts.values()),"Stations:",len(stations),"Cells:",len(tiles))

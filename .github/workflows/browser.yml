@@ -7,6 +7,7 @@ on:
       - '**/*.css'
       - 'tests/**'
       - 'scripts/station_identity.py'
+      - 'scripts/extract.py'
       - 'data/**'
       - '.github/workflows/browser.yml'
   workflow_dispatch:
@@ -23,6 +24,10 @@ jobs:
         run: node tests/station_identity_parity.cjs
       - name: Reference topology contract and encoding baseline
         run: node tests/topology_contract.cjs
+      - name: Actual isolated extractor v2 synthetic PBF
+        run: |
+          python -m pip install osmium
+          python tests/test_extract_topology.py -v
       - run: npm install --no-save playwright@1.56.1
       - run: npx playwright install --with-deps chromium
       - name: Test checked-out candidate locally
