@@ -25,7 +25,18 @@ jobs:
           sudo apt-get install -y osmium-tool
           python -m pip install osmium
       - name: Download India OSM extract
-        run: curl --fail --location --retry 3 --max-time 1200 https://download.geofabrik.de/asia/india-latest.osm.pbf -o india.osm.pbf
+        run: |
+          set -euo pipefail
+          for url in \
+            https://download.geofabrik.de/asia/india-latest.osm.pbf \
+            https://download-ext2.geofabrik.de/asia/india-latest.osm.pbf; do
+            rm -f india.osm.pbf
+            if curl --fail --location --retry 2 --retry-all-errors --retry-delay 5 --connect-timeout 20 --max-time 900 "$url" -o india.osm.pbf && osmium fileinfo india.osm.pbf; then
+              exit 0
+            fi
+          done
+          echo "All public download endpoints failed"
+          exit 1
       - name: Filter railway features
         run: osmium tags-filter india.osm.pbf 'w/railway=rail,narrow_gauge,construction,proposed,disused,abandoned' 'w/construction:railway' 'w/proposed:railway' 'n/railway=station,halt' -o rail.osm.pbf --overwrite
       - name: Generate static data
