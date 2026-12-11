@@ -183,7 +183,7 @@ jobs:
           path: ${{ runner.temp }}/station-identity-audit.json
           retention-days: 30
           if-no-files-found: error
-      - name: Compare every deployed tile and summary with exact release
+      - name: Compare deployed app, every tile and summary with exact release
         run: python scripts/verify_deployed_tiles.py --revision "$ATLAS_RELEASE" --wait-seconds 600
       - name: Run deployed browser regression
         env:
@@ -192,3 +192,5 @@ jobs:
           npm install --no-save playwright@1.56.1
           npx playwright install --with-deps chromium
           node tests/browser.cjs
+      - name: Recheck app and data identity after browser regression
+        run: python scripts/verify_deployed_tiles.py --revision "$ATLAS_RELEASE" --wait-seconds 0 --gate-only
