@@ -12,6 +12,8 @@ on:
     branches: [main]
     paths:
       - 'scripts/extract.py'
+      - 'scripts/verify_deployed_tiles.py'
+      - '.github/workflows/railway-data.yml'
   schedule:
     - cron: '23 4 * * 1'
 permissions:
@@ -29,8 +31,26 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ github.event_name == 'workflow_dispatch' && inputs.mode == 'verify' && github.sha || 'main' }}
+          ref: ${{ (github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.mode == 'verify')) && github.sha || 'main' }}
           fetch-depth: 0
+      - name: Select push mode from actual extractor change
+        if: github.event_name == 'push'
+        env:
+          PUSH_BEFORE: ${{ github.event.before }}
+          PUSH_AFTER: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$PUSH_AFTER"
+          git cat-file -e "$PUSH_BEFORE^{commit}"
+          if git diff --quiet "$PUSH_BEFORE" "$PUSH_AFTER" -- scripts/extract.py; then
+            echo "VERIFY_ONLY=true" >> "$GITHUB_ENV"
+            echo "Release gate maintenance only: verify exact push, no extraction"
+          else
+            rc=$?
+            test "$rc" = 1
+            echo "VERIFY_ONLY=false" >> "$GITHUB_ENV"
+            echo "Extractor changed: rebuild"
+          fi
       - name: Record checked-out base
         run: git rev-parse HEAD > "$RUNNER_TEMP/atlas-base"
       - name: Install extraction tools
