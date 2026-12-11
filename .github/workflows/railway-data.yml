@@ -38,11 +38,12 @@ jobs:
           echo "All public download endpoints failed"
           exit 1
       - name: Filter railway features
-        run: osmium tags-filter india.osm.pbf 'w/railway=rail,narrow_gauge,construction,proposed,disused,abandoned' 'w/construction:railway' 'w/proposed:railway' 'n/railway=station,halt' -o rail.osm.pbf --overwrite
+        run: osmium tags-filter india.osm.pbf 'w/railway=rail,narrow_gauge,construction,proposed,disused,abandoned' 'w/construction:railway' 'w/proposed:railway' 'nwr/railway=station,halt' -o rail.osm.pbf --overwrite
       - name: Generate static data
         run: |
-          rm -rf data
+          python -m py_compile scripts/extract.py
           python scripts/extract.py rail.osm.pbf
+          python -c "import json; a=json.load(open('data/station-audit.json')); assert a['raw_station_sources'].get('way',0)>0; assert any(s['tags'].get('ref')=='NAD' or s['tags'].get('railway:ref')=='NAD' for s in json.load(open('data/stations.json'))), 'Nagda still missing'; print('Recovered area records:',len(a['recovered_area_stations'])); print('New codes:',len(a['new_codes']))"
           python -m json.tool data/manifest.json
           du -sh data
           test "$(du -sb data | cut -f1)" -lt 90000000
