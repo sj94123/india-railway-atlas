@@ -1,0 +1,33 @@
+name: Inspect pre-extracted railway data
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - '.github/workflows/inspect-alternative.yml'
+permissions:
+  contents: read
+jobs:
+  inspect:
+    if: github.event.repository.private == false
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - name: Download railway-only dataset
+        run: |
+          curl -fL --retry 2 --retry-all-errors --connect-timeout 15 --max-time 120 'https://github.com/yashveeeeeeer/india-geodata/releases/download/infra%2Frailways/INDIAN_RAILWAYS.geojson' -o railway.geojson
+          du -h railway.geojson
+      - name: Inspect geometry and attributes
+        run: |
+          python - <<'PY'
+          import json, collections
+          d=json.load(open('railway.geojson'))
+          fs=d['features']
+          print('Feature count:',len(fs))
+          print('Geometry types:',collections.Counter(f['geometry']['type'] for f in fs if f.get('geometry')))
+          keys=collections.Counter(k for f in fs for k in (f.get('properties') or {}))
+          print('Property counts:',keys)
+          for k in keys:
+              if any(w in k.lower() for w in ('track','line','gauge','elect','status','const','type')):
+                  print(k,collections.Counter(str((f.get('properties') or {}).get(k)) for f in fs).most_common(15))
+          assert len(fs)>1000, 'Insufficient data'
+          PY
