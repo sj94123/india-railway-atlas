@@ -2,6 +2,7 @@ name: Build railway data
 on:
   workflow_dispatch:
   push:
+    branches: [main]
     paths:
       - 'scripts/**'
       - '.github/workflows/railway-data.yml'
@@ -9,6 +10,7 @@ on:
     - cron: '23 4 * * 1'
 permissions:
   contents: write
+  actions: read
 concurrency:
   group: railway-data
   cancel-in-progress: false
@@ -17,14 +19,37 @@ jobs:
     if: github.event.repository.private == false
     runs-on: ubuntu-latest
     timeout-minutes: 45
+    env:
+      RECOVER: ${{ github.event_name == 'push' && github.event.head_commit.message == 'Recover validated nationwide snapshot 16520423980 and harden publication' }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 0
+      - name: Record checked-out base
+        run: git rev-parse HEAD > "$RUNNER_TEMP/atlas-base"
+      - name: Recover exact validated artifact
+        if: env.RECOVER == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          git diff --exit-code b35a41aa11fdcde57fe03176bba56109e13e4f65 HEAD -- data/
+          git merge-base --is-ancestor e66719c16e480696829726b6ccdeccaa911bace6 HEAD
+          gh api repos/$GITHUB_REPOSITORY/actions/artifacts/16520423980 > "$RUNNER_TEMP/artifact-meta.json"
+          python -c "import json,os; m=json.load(open(os.environ['RUNNER_TEMP']+'/artifact-meta.json')); assert not m['expired']; assert m['workflow_run']['id']==48777715508; assert m['workflow_run']['head_sha']=='e66719c16e480696829726b6ccdeccaa911bace6'; assert m['digest']=='sha256:4d64a23cfaa7b094bc29997d4e09dbfd4635ea834c4d327512587842353fd2cc'"
+          gh api repos/$GITHUB_REPOSITORY/actions/artifacts/16520423980/zip > "$RUNNER_TEMP/railway-data.zip"
+          echo "4d64a23cfaa7b094bc29997d4e09dbfd4635ea834c4d327512587842353fd2cc  $RUNNER_TEMP/railway-data.zip" | sha256sum -c -
+          mkdir "$RUNNER_TEMP/snapshot"
+          unzip -q "$RUNNER_TEMP/railway-data.zip" -d "$RUNNER_TEMP/snapshot"
       - name: Install extraction tools
+        if: env.RECOVER != 'true'
         run: |
           sudo apt-get update -q
           sudo apt-get install -y osmium-tool
           python -m pip install osmium
       - name: Download India OSM extract
+        if: env.RECOVER != 'true'
         run: |
           set -euo pipefail
           for url in \
@@ -38,34 +63,139 @@ jobs:
           echo "All public download endpoints failed"
           exit 1
       - name: Filter railway features
+        if: env.RECOVER != 'true'
         run: osmium tags-filter india.osm.pbf 'w/railway=rail,narrow_gauge,construction,proposed,disused,abandoned' 'w/construction:railway' 'w/proposed:railway' 'nwr/railway=station,halt' -o rail.osm.pbf --overwrite
       - name: Generate static data
+        if: env.RECOVER != 'true'
         run: |
           python -m py_compile scripts/extract.py
+          find data -maxdepth 1 -regextype posix-extended -regex 'data/[0-9]+_[0-9]+\.json' -delete
           python scripts/extract.py rail.osm.pbf
           python -c "import json; a=json.load(open('data/station-audit.json')); assert a['raw_station_sources'].get('way',0)>0; assert any(s['tags'].get('ref')=='NAD' or s['tags'].get('railway:ref')=='NAD' for s in json.load(open('data/stations.json'))), 'Nagda still missing'; print('Recovered area records:',len(a['recovered_area_stations'])); print('New codes:',len(a['new_codes']))"
           python -m json.tool data/manifest.json
           du -sh data
           test "$(du -sb data | cut -f1)" -lt 90000000
+          mkdir "$RUNNER_TEMP/snapshot"
+          cp data/*.json "$RUNNER_TEMP/snapshot/"
+      - name: Validate complete snapshot and regenerate overview
+        run: |
+          set -euo pipefail
+          python - <<'PY'
+          import collections, json, math, os, pathlib, re
+          root=pathlib.Path(os.environ['RUNNER_TEMP'])/'snapshot'
+          load=lambda name: json.loads((root/name).read_text())
+          m=load('manifest.json'); stations=load('stations.json'); audit=load('station-audit.json')
+          assert m['source']=='Geofabrik India OpenStreetMap extract' and m['license']=='ODbL-1.0'
+          assert len(stations)==m['stations']==audit['final_records']
+          assert len({str(s['id']) for s in stations})==len(stations)
+          assert all(math.isfinite(s['lat']) and math.isfinite(s['lon']) and -90<=s['lat']<=90 and -180<=s['lon']<=180 for s in stations)
+          assert audit['raw_station_sources'].get('way',0)>0
+          nad=[s for s in stations if (s['tags'].get('railway:ref') or s['tags'].get('ref'))=='NAD']
+          assert any('nagda' in (s['tags'].get('name','')+' '+s['tags'].get('name:en','')).lower() for s in nad), nad
+          cells=m['cells']
+          assert len(cells)==len(set(cells))
+          assert all(re.fullmatch(r'[0-9]+_[0-9]+',k) for k in cells)
+          actual={p.stem for p in root.glob('*.json') if re.fullmatch(r'[0-9]+_[0-9]+',p.stem)}
+          assert actual==set(cells), (actual-set(cells),set(cells)-actual)
+          ways={}
+          for key in cells:
+              y,x=map(int,key.split('_'))
+              for w in load(key+'.json'):
+                  g=w['geometry']; assert len(g)>=2
+                  assert all(math.isfinite(p['lat']) and math.isfinite(p['lon']) for p in g)
+                  assert math.floor(min(p['lat'] for p in g))<=y<=math.floor(max(p['lat'] for p in g))
+                  assert math.floor(min(p['lon'] for p in g))<=x<=math.floor(max(p['lon'] for p in g))
+                  assert w['id'] not in ways or ways[w['id']]==w, w['id']
+                  ways[w['id']]=w
+          assert len(ways)==sum(m['ways'].values())
+          assert collections.Counter(w['tags'].get('railway','lifecycle') for w in ways.values())==m['ways']
+          if os.environ['RECOVER']=='true':
+              assert (len(stations),len(cells),len(ways))==(10603,308,62856)
+              assert len(audit['recovered_area_stations'])==338 and len(audit['ambiguous_codes'])==98
+          overview=[]
+          for w in ways.values():
+              g=w['geometry']; points=[[p['lat'],p['lon']] for i,p in enumerate(g) if i==0 or i==len(g)-1 or i%8==0]
+              overview.append({'tags':w['tags'],'geometry':points})
+          (root/'overview.json').write_text(json.dumps(overview,separators=(',',':'),ensure_ascii=False),encoding='utf-8')
+          print('Validated snapshot:',m['generated'],len(stations),'stations',len(cells),'cells',len(ways),'ways; NAD:',nad)
+          PY
       - name: Preserve validated snapshot for recovery
         uses: actions/upload-artifact@v4
         with:
           name: railway-data
-          path: data/
+          path: ${{ runner.temp }}/snapshot/
           retention-days: 1
           if-no-files-found: error
-      - name: Publish validated files
+      - name: Publish validated files atomically
         run: |
+          set -euo pipefail
           git config user.name "railway-data-bot"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add data
-          if ! git diff --cached --quiet; then
-            git commit -m "Refresh OSM railway data"
-            for attempt in 1 2 3; do
-              git fetch origin main
-              git rebase origin/main
-              if git push origin HEAD:main; then exit 0; fi
-              sleep 5
-            done
-            exit 1
-          fi
+          base=$(cat "$RUNNER_TEMP/atlas-base")
+          git restore --worktree --staged -- data/
+          git clean -f -- data/
+          for attempt in 1 2 3; do
+            git fetch origin main
+            git merge-base --is-ancestor "$base" origin/main
+            git diff --exit-code "$base" origin/main -- data/ scripts/extract.py .github/workflows/railway-data.yml
+            git checkout --detach origin/main
+            python - <<'PY'
+          import datetime, json, os, pathlib, re, shutil
+          root=pathlib.Path(os.environ['RUNNER_TEMP'])/'snapshot'; dest=pathlib.Path('data')
+          new=json.loads((root/'manifest.json').read_text())
+          current=json.loads((dest/'manifest.json').read_text())
+          parse=datetime.datetime.fromisoformat
+          assert parse(new['generated'])>parse(current['generated']), 'Stale or already published snapshot; refusing overwrite'
+          keys=set(new['cells'])
+          for p in dest.glob('*.json'):
+              if re.fullmatch(r'[0-9]+_[0-9]+',p.stem) and p.stem not in keys: p.unlink()
+          for name in ['manifest.json','stations.json','station-audit.json','overview.json']+[k+'.json' for k in sorted(keys)]:
+              shutil.copyfile(root/name,dest/name)
+          PY
+            git add data/
+            git diff --cached --quiet && { echo "No snapshot changes"; exit 1; }
+            git commit -m "Publish coherent validated OSM railway snapshot"
+            if git push origin HEAD:main; then
+              git rev-parse HEAD > "$RUNNER_TEMP/atlas-release"
+              exit 0
+            fi
+            git reset --hard origin/main
+            sleep 5
+          done
+          exit 1
+      - name: Check deployed snapshot identity and recovered station
+        env:
+          ATLAS_URL: https://india-railway-atlas-strata-7e6b.vercel.app
+        run: |
+          set -euo pipefail
+          python - <<'PY'
+          import json, os, pathlib, time, urllib.request
+          root=pathlib.Path(os.environ['RUNNER_TEMP'])/'snapshot'
+          base=os.environ['ATLAS_URL'].rstrip('/')+'/data/'
+          expected=json.loads((root/'manifest.json').read_text())
+          for i in range(60):
+              try:
+                  def fetch(name):
+                      return json.load(urllib.request.urlopen(base+name+'?release='+str(time.time_ns()),timeout=15))
+                  actual=fetch('manifest.json')
+                  if actual==expected:
+                      stations=fetch('stations.json'); audit=fetch('station-audit.json'); overview=fetch('overview.json')
+                      assert len(stations)==expected['stations']==audit['final_records']
+                      assert audit==json.loads((root/'station-audit.json').read_text())
+                      assert stations==json.loads((root/'stations.json').read_text())
+                      assert overview==json.loads((root/'overview.json').read_text())
+                      assert any((s['tags'].get('railway:ref') or s['tags'].get('ref'))=='NAD' and 'nagda' in (s['tags'].get('name','')+' '+s['tags'].get('name:en','')).lower() for s in stations)
+                      print('PASS deployed dataset identity',actual['generated'],actual['stations'],'stations; NAD in published raw data; overview',len(overview),'ways')
+                      break
+                  print('Waiting for deployment:',actual.get('generated'))
+              except Exception as exc: print('Deployment not yet verified:',repr(exc))
+              time.sleep(10)
+          else: raise SystemExit('Expected published snapshot not verified on production')
+          PY
+      - name: Run deployed browser regression
+        env:
+          ATLAS_URL: https://india-railway-atlas-strata-7e6b.vercel.app
+        run: |
+          npm install --no-save playwright@1.56.1
+          npx playwright install --with-deps chromium
+          node tests/browser.cjs
