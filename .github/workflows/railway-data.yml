@@ -1,0 +1,46 @@
+name: Build railway data
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - 'scripts/**'
+      - '.github/workflows/railway-data.yml'
+  schedule:
+    - cron: '23 4 * * 1'
+permissions:
+  contents: write
+concurrency:
+  group: railway-data
+  cancel-in-progress: false
+jobs:
+  extract:
+    if: github.event.repository.private == false
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install extraction tools
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y osmium-tool
+          python -m pip install osmium
+      - name: Download India OSM extract
+        run: curl --fail --location --retry 3 --max-time 1200 https://download.geofabrik.de/asia/india-latest.osm.pbf -o india.osm.pbf
+      - name: Filter railway features
+        run: osmium tags-filter india.osm.pbf 'w/railway=rail,narrow_gauge,construction,proposed,disused,abandoned' 'w/construction:railway' 'w/proposed:railway' 'n/railway=station,halt' -o rail.osm.pbf --overwrite
+      - name: Generate static data
+        run: |
+          rm -rf data
+          python scripts/extract.py rail.osm.pbf
+          python -m json.tool data/manifest.json
+          du -sh data
+          test "$(du -sb data | cut -f1)" -lt 90000000
+      - name: Publish validated files
+        run: |
+          git config user.name "railway-data-bot"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add data
+          if ! git diff --cached --quiet; then
+            git commit -m "Refresh OSM railway data"
+            git push
+          fi
