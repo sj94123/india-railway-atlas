@@ -6,6 +6,9 @@ on:
       - 'scripts/test_station_identity.py'
       - 'scripts/verify_deployed_tiles.py'
       - '.github/workflows/station-identity.yml'
+      - '.github/workflows/railway-data.yml'
+      - 'scripts/extract.py'
+      - 'scripts/test_verify_deployed_tiles.py'
       - 'data/**'
   push:
     branches: [main]
@@ -14,26 +17,27 @@ on:
       - 'scripts/test_station_identity.py'
       - 'scripts/verify_deployed_tiles.py'
       - '.github/workflows/station-identity.yml'
+      - '.github/workflows/railway-data.yml'
+      - 'scripts/extract.py'
+      - 'scripts/test_verify_deployed_tiles.py'
       - 'data/**'
-  workflow_run:
-    workflows: [Build railway data]
-    types: [completed]
-    branches: [main]
 permissions:
   contents: read
 jobs:
   audit:
-    if: github.event.repository.private == false && (github.event_name != 'workflow_run' || github.event.workflow_run.conclusion == 'success')
+    if: github.event.repository.private == false
     runs-on: ubuntu-24.04
     timeout-minutes: 8
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ github.event_name == 'workflow_run' && 'main' || github.sha }}
+          ref: ${{ github.sha }}
           persist-credentials: false
       - name: Test fixed fixtures and snapshot invariants
         run: python scripts/test_station_identity.py -v
-      - name: Audit existing published station records
+      - name: Test release verifier without production dependency
+        run: python scripts/test_verify_deployed_tiles.py -v
+      - name: Audit checked-out station records
         run: python scripts/station_identity.py --output "$RUNNER_TEMP/station-identity-audit.json"
       - name: Preserve audit evidence
         uses: actions/upload-artifact@v4
@@ -42,6 +46,3 @@ jobs:
           path: ${{ runner.temp }}/station-identity-audit.json
           retention-days: 30
           if-no-files-found: error
-      - name: Compare all deployed static tile and summary SHA256 digests
-        if: github.event_name != 'pull_request' || (github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.head.ref == 'p1-station-identity-audit')
-        run: python scripts/verify_deployed_tiles.py
