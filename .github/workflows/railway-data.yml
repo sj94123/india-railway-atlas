@@ -12,6 +12,14 @@ on:
     branches: [main]
     paths:
       - 'scripts/extract.py'
+      - 'index.html'
+      # Reviewed manual data recovery pushes need verification too. The normal
+      # GITHUB_TOKEN publication does not emit another push-triggered run.
+      - 'data/**'
+      - '**/*.js'
+      - '**/*.css'
+      - 'tests/**'
+      - '.github/workflows/browser.yml'
       - 'scripts/verify_deployed_tiles.py'
       - '.github/workflows/railway-data.yml'
   schedule:
@@ -203,6 +211,8 @@ jobs:
           path: ${{ runner.temp }}/station-identity-audit.json
           retention-days: 30
           if-no-files-found: error
+      - name: Compare actual UI identity policy with Python audit
+        run: node tests/station_identity_parity.cjs
       - name: Compare deployed app, every tile and summary with exact release
         run: python scripts/verify_deployed_tiles.py --revision "$ATLAS_RELEASE" --wait-seconds 600
       - name: Run deployed browser regression
