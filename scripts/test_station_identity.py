@@ -41,29 +41,71 @@ class IdentityTest(unittest.TestCase):
         self.assertTrue(r["scope_conflict"])
         self.assertEqual(r["code_status"], "generic_unverified_candidate")
 
-    def test_actual_snapshot(self):
+    def test_reference_evidence_and_conflicts(self):
+        for explicit, generic, expected in (("ABC", "XYZ", ["ABC", "XYZ"]),
+                                             ("??", "XYZ", ["XYZ"]),
+                                             ("ABC", "1", ["ABC"])):
+            r = identity(station({"railway:ref": explicit, "ref": generic}))
+            self.assertEqual(r["code_candidates"], expected)
+            self.assertTrue(r["ref_conflict"])
+            self.assertTrue(r["requires_ref_review"])
+            self.assertEqual(r["code_status"], "conflicting_refs")
+            self.assertEqual([e["raw"] for e in r["ref_evidence"]], [explicit, generic])
+            self.assertFalse(r["code_verified"])
+        r = identity(station({}))
+        self.assertEqual((r["code_status"], r["code_candidates"], r["ref_evidence"]), ("missing", [], []))
+        r = identity(station({"public_transport": "platform", "railway:ref": "ABC", "ref": "P1"}))
+        self.assertEqual(r["code_candidates"], ["ABC"])
+        self.assertEqual(r["code_source"], "railway:ref")
+        self.assertTrue(r["requires_ref_review"])
+        self.assertEqual(r["ref_evidence"][1]["disposition"], "review_stop_or_platform")
+        r = identity(station({"railway:ref": "AB-C"}))
+        self.assertEqual(r["ref_evidence"][0]["disposition"], "review_unusual_format")
+        self.assertTrue(r["requires_ref_review"])
+        self.assertEqual(r["raw_railway_ref"], "AB-C")
+
+    def test_fixed_nad_and_overlap(self):
+        raw = station({"name:en": "Nagda Junction", "railway:ref": "NAD", "network": "IR"})
+        raw.update(id="osm-way-1363299986", osm_type="way")
+        r = identity(raw)
+        self.assertEqual((r["code_candidate"], r["scope"], r["osm_type"], r["name_status"]),
+                         ("NAD", "ir", "way", "english_only"))
+        r = identity(station({"network": "Mumbai Suburban Railway", "operator": "WR"}))
+        self.assertEqual(r["scope_labels"], ["ir", "suburban"])
+        self.assertFalse(r["scope_conflict"])
+
+    def test_new_collision_from_alternate_reference(self):
+        a = station({"railway:ref": "AAA", "ref": "BBB"})
+        b = station({"railway:ref": "BBB"})
+        b["id"] = 2
+        report = audit([a, b], {"final_records": 2, "ambiguous_codes": {}},
+                       {"stations": 2, "generated": "fixture"})
+        self.assertEqual(report["new_candidate_collision_codes"], ["BBB"])
+        self.assertEqual({r["id"] for r in report["candidate_collision_groups"]["BBB"]}, {1, 2})
+
+    def test_actual_snapshot_invariants(self):
         data = pathlib.Path("data")
         load = lambda n: json.loads((data / n).read_text())
         raw = load("stations.json")
         legacy = load("station-audit.json")
-        report = audit(raw, legacy, load("manifest.json"))
+        manifest = load("manifest.json")
+        report = audit(raw, legacy, manifest)
         self.assertEqual(sum(report["scope_counts"].values()), len(raw))
         self.assertEqual(set(report["legacy_ambiguity_groups"]), set(legacy["ambiguous_codes"]))
         self.assertEqual(sum(report["legacy_ambiguity_counts"].values()), len(legacy["ambiguous_codes"]))
-        rows = {str(s["id"]): s for s in report["records"]}
-        for id_ in ("12150235775", "1495316536"):
-            self.assertIsNone(rows[id_]["code_candidate"])
-        for code, expected in (("RN", {"ir", "metro"}), ("STC", {"suburban", "metro"})):
-            group = report["legacy_ambiguity_groups"][code]
-            self.assertEqual(group["status"], "still_ambiguous")
-            self.assertTrue(expected.issubset({s["scope"] for s in group["members"]}))
-        nad = rows["osm-way-1363299986"]
-        self.assertEqual(nad["code_candidate"], "NAD")
-        self.assertEqual(nad["scope"], "ir")
-        self.assertEqual(nad["osm_type"], "way")
-        self.assertEqual(rows["99902837"]["scope"], "cross_border_network")
-        self.assertEqual(rows["399602847"]["scope"], "cross_border_network")
-        self.assertEqual(rows["353854806"]["scope"], "unknown")
+        self.assertEqual(sum(report["name_status_counts"].values()), len(raw))
+        self.assertEqual(sum(report["code_status_counts"].values()), len(raw))
+        for original, row in zip(raw, report["records"]):
+            self.assertEqual(row["id"], original["id"])
+            self.assertEqual(row["raw_ref"], original["tags"].get("ref"))
+            self.assertEqual(row["raw_railway_ref"], original["tags"].get("railway:ref"))
+            self.assertFalse(row["code_verified"])
+        groups = {}
+        for row in report["records"]:
+            for code in row["code_candidates"]:
+                groups.setdefault(code, set()).add(row["id"])
+        self.assertEqual({c: {r["id"] for r in members} for c, members in report["candidate_collision_groups"].items()},
+                         {c: ids for c, ids in groups.items() if len(ids) > 1})
 
 if __name__ == "__main__":
     unittest.main()
