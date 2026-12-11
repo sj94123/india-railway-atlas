@@ -1,0 +1,28 @@
+name: Station identity audit
+on:
+  push:
+    branches: [p1-station-identity-audit]
+    paths:
+      - 'scripts/station_identity.py'
+      - 'scripts/test_station_identity.py'
+      - '.github/workflows/station-identity.yml'
+permissions:
+  contents: read
+jobs:
+  audit:
+    if: github.event.repository.private == false
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - name: Test fixtures and full snapshot
+        run: python scripts/test_station_identity.py -v
+      - name: Audit existing published station records
+        run: python scripts/station_identity.py --output "$RUNNER_TEMP/station-identity-audit.json"
+      - name: Preserve audit evidence
+        uses: actions/upload-artifact@v4
+        with:
+          name: station-identity-audit
+          path: ${{ runner.temp }}/station-identity-audit.json
+          retention-days: 1
+          if-no-files-found: error
