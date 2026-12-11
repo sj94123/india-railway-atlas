@@ -109,7 +109,10 @@ jobs:
           for w in ways.values():
               g=w['geometry']; points=[[p['lat'],p['lon']] for i,p in enumerate(g) if i==0 or i==len(g)-1 or i%8==0]
               overview.append({'tags':w['tags'],'geometry':points})
-          (root/'overview.json').write_text(json.dumps(overview,separators=(',',':'),ensure_ascii=False),encoding='utf-8')
+          if os.environ['VERIFY_ONLY']=='true':
+              assert load('overview.json')==overview, 'Committed overview does not match tiles'
+          else:
+              (root/'overview.json').write_text(json.dumps(overview,separators=(',',':'),ensure_ascii=False),encoding='utf-8')
           print('Validated snapshot:',m['generated'],len(stations),'stations',len(cells),'cells',len(ways),'ways; NAD:',nad)
           PY
       - name: Test station identity before publication

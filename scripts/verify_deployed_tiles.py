@@ -63,7 +63,10 @@ def verify(expected, fetch_bytes, wait_seconds, clock=time.monotonic, sleep=time
         except (AssertionError, OSError, TimeoutError) as changed:
             raise RuntimeError("Production manifest changed or became unavailable during verification; no integrity verdict") from changed
         raise RuntimeError("Expected manifest is live but a release file failed integrity/download verification") from exc
-    check("manifest.json")
+    try:
+        check("manifest.json")
+    except (AssertionError, OSError, TimeoutError) as changed:
+        raise RuntimeError("Production manifest changed or became unavailable during verification; no integrity verdict") from changed
     return hashes
 
 def main():

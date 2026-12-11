@@ -43,5 +43,17 @@ class ReleaseVerifierTest(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "manifest changed"):
             verify(self.expected, fetch, 0)
 
+    def test_manifest_changes_after_successful_file_reads(self):
+        count = 0
+        def fetch(name):
+            nonlocal count
+            if name == "manifest.json":
+                count += 1
+                if count == 3:
+                    return b"new release"
+            return self.data[name]
+        with self.assertRaisesRegex(RuntimeError, "manifest changed"):
+            verify(self.expected, fetch, 0)
+
 if __name__ == "__main__":
     unittest.main()
