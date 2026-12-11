@@ -1,11 +1,14 @@
-name: Atlas browser acceptance
+name: Atlas candidate browser acceptance
 on:
-  workflow_dispatch:
-  push:
+  pull_request:
     paths:
       - 'index.html'
+      - '**/*.js'
+      - '**/*.css'
       - 'tests/**'
+      - 'data/**'
       - '.github/workflows/browser.yml'
+  workflow_dispatch:
 permissions:
   contents: read
 jobs:
@@ -17,7 +20,13 @@ jobs:
       - uses: actions/checkout@v4
       - run: npm install --no-save playwright@1.56.1
       - run: npx playwright install --with-deps chromium
-      - name: Test actual production website
+      - name: Test checked-out candidate locally
         env:
-          ATLAS_URL: https://india-railway-atlas-strata-7e6b.vercel.app
-        run: node tests/browser.cjs
+          ATLAS_URL: http://127.0.0.1:8080/
+        run: |
+          set -euo pipefail
+          python -m http.server 8080 --bind 127.0.0.1 > "$RUNNER_TEMP/atlas-http.log" 2>&1 &
+          server=$!
+          trap 'kill "$server" || true' EXIT
+          curl --retry 10 --retry-connrefused --retry-delay 1 --fail --silent "$ATLAS_URL" -o /dev/null
+          node tests/browser.cjs
