@@ -1,5 +1,7 @@
 """Actual pyosmium PBF -> isolated v2 extractor smoke test, never writes data/."""
 import gzip
+import copy
+import shutil
 import json
 import pathlib
 import subprocess
@@ -9,6 +11,8 @@ import unittest
 import osmium
 
 ROOT=pathlib.Path(__file__).resolve().parents[1]
+sys.path.insert(0,str(ROOT/"tools"))
+from topology_snapshot import validate
 
 class ExtractTopology(unittest.TestCase):
     def test_actual_pbf(self):
@@ -83,6 +87,42 @@ class ExtractTopology(unittest.TestCase):
             self.assertEqual(merge["kept_raw"]["tags"]["name"],"Fixture A")
             self.assertEqual(merge["removed_raw"]["tags"]["name"],"Fixture B")
             self.assertEqual(merge["conflicting_tags"]["name"],{"kept":"Fixture A","removed":"Fixture B"})
+            # Validate actual extractor output, not a hand-authored v2 snapshot.
+            subprocess.run([sys.executable,str(ROOT/"tools/topology_snapshot.py"),str(out),
+                "--allow-prototype","--allow-fixture","--write-overview"],check=True,cwd=ROOT)
+            overview,metrics=validate(out,allow_prototype=True,allow_fixture=True)
+            self.assertEqual(metrics["runs"],5)
+            self.assertEqual(metrics["sourceWaysWithRuns"],4)
+            self.assertEqual(metrics["edges"],5)
+            self.assertEqual({(w["id"],w["run"]) for w in overview},set(records))
+            self.assertEqual([w["run"] for w in overview if w["id"]==10],[0,3])
+            with self.assertRaisesRegex(ValueError,"promotion"):
+                validate(out)
+            with self.assertRaisesRegex(ValueError,"fixture rejected"):
+                validate(out,allow_prototype=True)
+            def mutate(name, edit, error):
+                broken=base/name
+                shutil.copytree(out,broken)
+                edit(broken)
+                with self.assertRaisesRegex(ValueError,error):
+                    validate(broken,allow_prototype=True,allow_fixture=True)
+            def change(root, name, fn):
+                path=root/name
+                obj=json.loads(path.read_text())
+                fn(obj)
+                path.write_text(json.dumps(obj))
+            cell="22_78.json"
+            def omitted(root):
+                change(root,cell,lambda rows: rows.__setitem__(slice(None),[w for w in rows if (w["id"],w["run"])!=(10,0)]))
+            mutate("omitted",omitted,"tile membership")
+            mutate("duplicate",lambda root:change(root,cell,lambda rows:rows.append(copy.deepcopy(rows[0]))),"duplicate run")
+            mutate("legacy",lambda root:change(root,cell,lambda rows:rows[0].pop("run")),"mixed legacy")
+            mutate("mixed-vertices",lambda root:change(root,cell,lambda rows:rows[0]["geometry"][0].pop("nodeId")),"node ID")
+            mutate("indices",lambda root:change(root,cell,lambda rows:rows[0]["geometry"][1].__setitem__("vertexIndex",99)),"nonadjacent")
+            mutate("conflicting-copy",lambda root:change(root,cell,lambda rows:next(w for w in rows if (w["id"],w["run"])==(10,0))["tags"].__setitem__("gauge","1000")),"conflicting tile copies")
+            mutate("node-conflict",lambda root:change(root,cell,lambda rows:next(w for w in rows if w["id"]==12)["geometry"][0].__setitem__("lat",22.15)),"conflicting coordinates")
+            mutate("overview-loss",lambda root:change(root,"overview.json",lambda rows:rows.pop()),"overview differs")
+            mutate("manifest-version",lambda root:change(root,"manifest.json",lambda m:m.__setitem__("topologySchemaVersion",1)),"expected v2")
             # The prototype refuses to overwrite an existing output or use the live data path.
             for target in (out,ROOT/"data"/"fixture"):
                 p=subprocess.run([sys.executable,str(ROOT/"scripts/extract.py"),str(source),

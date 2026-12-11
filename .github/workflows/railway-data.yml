@@ -110,6 +110,7 @@ jobs:
           root=pathlib.Path(os.environ['RUNNER_TEMP'])/'snapshot'
           load=lambda name: json.loads((root/name).read_text())
           m=load('manifest.json'); stations=load('stations.json'); audit=load('station-audit.json')
+          assert 'topologySchemaVersion' not in m and not m.get('prototype') and not m.get('fixture'), 'Only legacy production snapshots supported; v2 promotion not implemented'
           assert m['source']=='Geofabrik India OpenStreetMap extract' and m['license']=='ODbL-1.0'
           assert len(stations)==m['stations']==audit['final_records']
           assert len({str(s['id']) for s in stations})==len(stations)
@@ -126,6 +127,7 @@ jobs:
           for key in cells:
               y,x=map(int,key.split('_'))
               for w in load(key+'.json'):
+                  assert 'run' not in w and all('nodeId' not in p and 'vertexIndex' not in p for p in w['geometry']), 'Mixed or unsupported topology tile'
                   g=w['geometry']; assert len(g)>=2
                   assert all(math.isfinite(p['lat']) and math.isfinite(p['lon']) for p in g)
                   assert math.floor(min(p['lat'] for p in g))<=y<=math.floor(max(p['lat'] for p in g))
