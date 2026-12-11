@@ -17,9 +17,10 @@ concurrency:
 jobs:
   extract:
     if: github.event.repository.private == false
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 45
     env:
+      VERIFY_ONLY: ${{ github.event_name == 'push' && github.event.head_commit.message == 'Pin supported browser runner and verify published snapshot without rebuilding' }}
       RECOVER: ${{ github.event_name == 'push' && github.event.head_commit.message == 'Recover validated nationwide snapshot 16520423980 and harden publication' }}
     steps:
       - uses: actions/checkout@v4
@@ -43,13 +44,13 @@ jobs:
           mkdir "$RUNNER_TEMP/snapshot"
           unzip -q "$RUNNER_TEMP/railway-data.zip" -d "$RUNNER_TEMP/snapshot"
       - name: Install extraction tools
-        if: env.RECOVER != 'true'
+        if: env.RECOVER != 'true' && env.VERIFY_ONLY != 'true'
         run: |
           sudo apt-get update -q
           sudo apt-get install -y osmium-tool
           python -m pip install osmium
       - name: Download India OSM extract
-        if: env.RECOVER != 'true'
+        if: env.RECOVER != 'true' && env.VERIFY_ONLY != 'true'
         run: |
           set -euo pipefail
           for url in \
@@ -63,10 +64,10 @@ jobs:
           echo "All public download endpoints failed"
           exit 1
       - name: Filter railway features
-        if: env.RECOVER != 'true'
+        if: env.RECOVER != 'true' && env.VERIFY_ONLY != 'true'
         run: osmium tags-filter india.osm.pbf 'w/railway=rail,narrow_gauge,construction,proposed,disused,abandoned' 'w/construction:railway' 'w/proposed:railway' 'nwr/railway=station,halt' -o rail.osm.pbf --overwrite
       - name: Generate static data
-        if: env.RECOVER != 'true'
+        if: env.RECOVER != 'true' && env.VERIFY_ONLY != 'true'
         run: |
           python -m py_compile scripts/extract.py
           find data -maxdepth 1 -regextype posix-extended -regex 'data/[0-9]+_[0-9]+\.json' -delete
@@ -75,6 +76,11 @@ jobs:
           python -m json.tool data/manifest.json
           du -sh data
           test "$(du -sb data | cut -f1)" -lt 90000000
+          mkdir "$RUNNER_TEMP/snapshot"
+          cp data/*.json "$RUNNER_TEMP/snapshot/"
+      - name: Stage committed snapshot for verification only
+        if: env.VERIFY_ONLY == 'true'
+        run: |
           mkdir "$RUNNER_TEMP/snapshot"
           cp data/*.json "$RUNNER_TEMP/snapshot/"
       - name: Validate complete snapshot and regenerate overview
@@ -120,6 +126,7 @@ jobs:
           print('Validated snapshot:',m['generated'],len(stations),'stations',len(cells),'cells',len(ways),'ways; NAD:',nad)
           PY
       - name: Preserve validated snapshot for recovery
+        if: env.VERIFY_ONLY != 'true'
         uses: actions/upload-artifact@v4
         with:
           name: railway-data
@@ -127,6 +134,7 @@ jobs:
           retention-days: 1
           if-no-files-found: error
       - name: Publish validated files atomically
+        if: env.VERIFY_ONLY != 'true'
         run: |
           set -euo pipefail
           git config user.name "railway-data-bot"
