@@ -1,0 +1,48 @@
+name: Station identity audit
+on:
+  pull_request:
+    paths:
+      - 'scripts/station_identity.py'
+      - 'scripts/test_station_identity.py'
+      - 'scripts/verify_deployed_tiles.py'
+      - '.github/workflows/station-identity.yml'
+      - '.github/workflows/railway-data.yml'
+      - 'scripts/extract.py'
+      - 'scripts/test_verify_deployed_tiles.py'
+      - 'data/**'
+  push:
+    branches: [main]
+    paths:
+      - 'scripts/station_identity.py'
+      - 'scripts/test_station_identity.py'
+      - 'scripts/verify_deployed_tiles.py'
+      - '.github/workflows/station-identity.yml'
+      - '.github/workflows/railway-data.yml'
+      - 'scripts/extract.py'
+      - 'scripts/test_verify_deployed_tiles.py'
+      - 'data/**'
+permissions:
+  contents: read
+jobs:
+  audit:
+    if: github.event.repository.private == false
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Test fixed fixtures and snapshot invariants
+        run: python scripts/test_station_identity.py -v
+      - name: Test release verifier without production dependency
+        run: python scripts/test_verify_deployed_tiles.py -v
+      - name: Audit checked-out station records
+        run: python scripts/station_identity.py --output "$RUNNER_TEMP/station-identity-audit.json"
+      - name: Preserve audit evidence
+        uses: actions/upload-artifact@v4
+        with:
+          name: station-identity-audit
+          path: ${{ runner.temp }}/station-identity-audit.json
+          retention-days: 30
+          if-no-files-found: error
