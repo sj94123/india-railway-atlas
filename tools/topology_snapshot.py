@@ -48,6 +48,56 @@ def station_index(rows):
     return result
 
 
+# Provisional review threshold, not a deletion or official accuracy rule.
+MATERIAL_MOVE_METRES = 250
+REVIEW_TAGS = {"ref","railway:ref","railway","station","public_transport",
+               "network","operator","gauge","railway:station_category"}
+
+def retained_changes(old, current):
+    changes = []
+    for key in sorted(set(old) & set(current)):
+        a,b = old[key],current[key]
+        require(all(number(row.get("lat"),90) and number(row.get("lon"),180)
+                    for row in (a,b)), "invalid retained station coordinates")
+        lat1,lat2 = map(math.radians,(a["lat"],b["lat"]))
+        dlat = lat2-lat1
+        dlon = math.radians(b["lon"]-a["lon"])
+        hav = math.sin(dlat/2)**2 + math.cos(lat1)*math.cos(lat2)*math.sin(dlon/2)**2
+        metres = 6371000*2*math.asin(math.sqrt(min(1,max(0,hav))))
+        tags = {k:{"before":a["tags"].get(k),"after":b["tags"].get(k)}
+                for k in sorted(set(a["tags"]) | set(b["tags"]))
+                if a["tags"].get(k) != b["tags"].get(k)}
+        moved = (a["lat"],a["lon"]) != (b["lat"],b["lon"])
+        if not moved and not tags:
+            continue
+        review = []
+        if metres >= MATERIAL_MOVE_METRES:
+            review.append("material-coordinate-move")
+        if REVIEW_TAGS & tags.keys():
+            review.append("scope-code-or-gauge-change")
+        changes.append({"id":key,"before":[a["lat"],a["lon"]],"after":[b["lat"],b["lon"]],
+                        "distanceMetres":round(metres,3),"tags":tags,"review":review})
+    return changes
+
+
+def enumerate_source_stations(path):
+    """Independent filtered-PBF tag enumeration, without area assembly or dedup."""
+    import osmium
+    result = {}
+    class Source(osmium.SimpleHandler):
+        def record(self, obj, kind):
+            if obj.tags.get("railway") not in ("station","halt"):
+                return
+            key = str(obj.id) if kind == "node" else f"osm-{kind}-{obj.id}"
+            require(key not in result, "duplicate source station identity")
+            result[key] = kind
+        def node(self,n): self.record(n,"node")
+        def way(self,w): self.record(w,"way")
+        def relation(self,r): self.record(r,"relation")
+    Source().apply_file(str(path))
+    return result
+
+
 def check_station_evidence(manifest, audit, stations, *, filtered_input, baseline, baseline_commit):
     fixture = manifest["fixture"]
     evidence = manifest.get("inputEvidence")
@@ -68,6 +118,22 @@ def check_station_evidence(manifest, audit, stations, *, filtered_input, baselin
     sources = collections.Counter(s.get("osm_type") for s in raw.values())
     require(set(sources) <= {"node","way","relation"} and dict(sources) == audit.get("raw_station_sources"),
             "raw station source count mismatch")
+    candidates = audit.get("sourceStationCandidates")
+    rejected = audit.get("rejectedStationIds")
+    require(isinstance(candidates,dict) and isinstance(rejected,dict),
+            "missing source station enumeration")
+    require(set(candidates) == set(raw) | set(rejected) and not (set(raw) & set(rejected)),
+            "source station accounting mismatch")
+    require(all(candidates[k] == row["osm_type"] for k,row in raw.items()),
+            "source station type mismatch")
+    for k,reason in rejected.items():
+        kind = candidates[k]
+        require(kind in ("node","way","relation") and reason in
+                (("invalid-node-location",) if kind == "node" else
+                 ("invalid-area-location","no-emitted-area")), "invalid station rejection reason")
+    if filtered_input is not None:
+        require(candidates == enumerate_source_stations(filtered_input),
+                "independent source station enumeration mismatch")
     merges = audit.get("duplicate_representations_removed")
     require(isinstance(merges,list), "missing station merge evidence")
     replay = copy.deepcopy(raw)
@@ -114,6 +180,11 @@ def check_station_evidence(manifest, audit, stations, *, filtered_input, baselin
     require(coverage.get("missingRaw") == sorted(set(old)-set(raw))
             and coverage.get("missingFinal") == sorted(set(old)-set(final))
             and coverage.get("addedFinal") == sorted(set(final)-set(old)), "baseline identity coverage mismatch")
+    changes = retained_changes(old,final)
+    require(coverage.get("retainedFinalChanges") == changes,
+            "baseline retained station changes mismatch")
+    require(coverage.get("reviewRequiredIds") == [c["id"] for c in changes if c["review"]],
+            "baseline station review flags mismatch")
 
 
 def validate(root, *, allow_prototype=False, allow_fixture=False, check_overview=True,

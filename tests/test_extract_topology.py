@@ -82,6 +82,8 @@ class ExtractTopology(unittest.TestCase):
             self.assertEqual(records[14,0]["tags"]["disused:railway"],"rail")
             self.assertEqual(records[14,0]["tags"]["abandoned"],"yes")
             audit=load("station-audit.json")
+            self.assertEqual(audit["sourceStationCandidates"],{"1":"node","7":"node"})
+            self.assertEqual(audit["rejectedStationIds"],{})
             self.assertEqual(len(audit["duplicate_representations_removed"]),1)
             merge=audit["duplicate_representations_removed"][0]
             self.assertEqual(merge["kept_raw"]["tags"]["name"],"Fixture A")
@@ -146,7 +148,7 @@ class ExtractTopology(unittest.TestCase):
             self.assertEqual(load("way-audit.json")["10"],{"vertices":5,"invalid":[2],"runs":[[0,2],[3,2]]})
             mutate("missing-input-evidence",lambda root:change(root,"manifest.json",lambda m:m.pop("inputEvidence")),"input evidence")
             mutate("missing-raw",lambda root:change(root,"station-audit.json",lambda a:a.pop("rawRecords")),"station records")
-            mutate("raw-id-mismatch",lambda root:change(root,"station-audit.json",lambda a:a["rawRecords"][1].__setitem__("id",99)),"station merge")
+            mutate("raw-id-mismatch",lambda root:change(root,"station-audit.json",lambda a:a["rawRecords"][1].__setitem__("id",99)),"source station accounting")
             mutate("merge-conflicts",lambda root:change(root,"station-audit.json",lambda a:a["duplicate_representations_removed"][0]["conflicting_tags"].clear()),"conflict evidence")
             mutate("unaccounted-raw",lambda root:change(root,"station-audit.json",lambda a:a["duplicate_representations_removed"].clear()),"unaccounted raw")
             with self.assertRaisesRegex(ValueError,"external filtered input"):
@@ -163,7 +165,9 @@ class ExtractTopology(unittest.TestCase):
             baseline=base/"pinned-legacy-baseline"
             baseline.mkdir()
             (baseline/"manifest.json").write_text(json.dumps({"stations":2}))
-            (baseline/"stations.json").write_text(json.dumps([{"id":1,"tags":{"ref":"ZZX"}},{"id":99,"tags":{"ref":"OLD"}}]))
+            (baseline/"stations.json").write_text(json.dumps([
+                {"id":1,"lat":22.11,"lon":77.9,"tags":{"ref":"OLD","network":"Fixture old network"}},
+                {"id":99,"lat":22.2,"lon":78.0,"tags":{"ref":"OLD"}}]))
             second=base/"baseline-v2"
             subprocess.run([sys.executable,str(ROOT/"scripts/extract.py"),str(source),
                 "--topology-v2","--fixture","--output",str(second),"--baseline",str(baseline),
@@ -173,9 +177,38 @@ class ExtractTopology(unittest.TestCase):
             self.assertEqual(coverage["missingFinal"],["99"])
             self.assertEqual(coverage["addedFinal"],[])
             self.assertEqual(coverage["baseline"]["commit"],"a"*40)
+            self.assertEqual(coverage["reviewRequiredIds"],["1"])
+            delta=coverage["retainedFinalChanges"][0]
+            self.assertEqual(delta["id"],"1")
+            self.assertGreater(delta["distanceMetres"],1000)
+            self.assertIn("material-coordinate-move",delta["review"])
+            self.assertIn("scope-code-or-gauge-change",delta["review"])
+            self.assertEqual(delta["tags"]["network"],{"before":"Fixture old network","after":None})
             opts=dict(allow_prototype=True,allow_fixture=True,check_overview=False,
                       filtered_input=source,baseline=baseline,baseline_commit="a"*40)
             validate(second,**opts)
+            # Exercise nonfixture validation gates with synthetic bytes only;
+            # never publish or treat this test as nationwide acceptance.
+            positive=base/"nonfixture-gate"
+            shutil.copytree(second,positive)
+            change(positive,"manifest.json",lambda m:m.__setitem__("fixture",False))
+            external_opts={**opts,"allow_fixture":False}
+            validate(positive,**external_opts)
+            change(positive,"station-audit.json",lambda a:a["baselineCoverage"]["retainedFinalChanges"].clear())
+            with self.assertRaisesRegex(ValueError,"baseline retained station changes"):
+                validate(positive,**external_opts)
+            # An internally consistent omission of a merged source record
+            # must still fail the independent PBF enumeration.
+            omitted_source=base/"omitted-source-station"
+            shutil.copytree(out,omitted_source)
+            def omit_source(a):
+                a["rawRecords"]=[row for row in a["rawRecords"] if row["id"]!=7]
+                a["raw_station_sources"]["node"]=1
+                a["sourceStationCandidates"].pop("7")
+                a["duplicate_representations_removed"].clear()
+            change(omitted_source,"station-audit.json",omit_source)
+            with self.assertRaisesRegex(ValueError,"independent source station enumeration"):
+                validate(omitted_source,allow_prototype=True,allow_fixture=True,filtered_input=source)
             with self.assertRaisesRegex(ValueError,"external pinned baseline"):
                 validate(second,allow_prototype=True,allow_fixture=True,check_overview=False)
             change(second,"station-audit.json",lambda a:a["baselineCoverage"]["missingRaw"].clear())

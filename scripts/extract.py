@@ -8,6 +8,9 @@ parser.add_argument("--fixture", action="store_true", help="Allow small isolated
 parser.add_argument("--baseline", type=pathlib.Path, help="Read-only pinned legacy snapshot directory")
 parser.add_argument("--baseline-commit", help="Exact Git commit of baseline")
 args=parser.parse_args()
+if args.topology_v2:
+    sys.path.insert(0,str(pathlib.Path(__file__).resolve().parents[1]/"tools"))
+    from topology_snapshot import retained_changes, station_index
 def digest(path):
     with open(path,"rb") as f:
         return hashlib.file_digest(f,"sha256").hexdigest()
@@ -42,6 +45,8 @@ tiles=collections.defaultdict(list)
 stations=[]
 station_sources=collections.Counter()
 invalid_stations=collections.Counter()
+source_station_candidates={}
+rejected_station_ids={}
 old_stations_path=(args.baseline or out)/'stations.json'
 previous_stations=json.loads(old_stations_path.read_text()) if old_stations_path.exists() else []
 counts=collections.Counter()
@@ -76,16 +81,28 @@ def vertex_runs(nodes, invalid_indices):
     if len(run)>=2:yield run
     elif run:topology_audit["singleton_runs"]+=1
 class Rails(osmium.SimpleHandler):
+    def station_candidate(self,obj,kind):
+        if args.topology_v2:
+            key=str(obj.id) if kind=="node" else f"osm-{kind}-{obj.id}"
+            if key in source_station_candidates:raise ValueError("Duplicate source station candidate")
+            source_station_candidates[key]=kind
+    def relation(self,r):
+        if r.tags.get("railway") in ("station","halt"):
+            self.station_candidate(r,"relation")
     def node(self,n):
         if n.tags.get("railway") in ("station","halt"):
+            self.station_candidate(n,"node")
             if not n.location.valid():
+                if args.topology_v2:rejected_station_ids[str(n.id)]="invalid-node-location"
                 invalid_stations["node"]+=1
                 return
             station_sources["node"]+=1
             stations.append({"id":n.id,"lat":round(n.location.lat,6),"lon":round(n.location.lon,6),"tags":tags(n.tags),"osm_type":"node"})
     def way(self,w):
         t=w.tags
-        if t.get("railway") in ("station","halt"):return
+        if t.get("railway") in ("station","halt"):
+            self.station_candidate(w,"way")
+            return
         lifecycle=("construction:railway","proposed:railway")
         if args.topology_v2:lifecycle+=("disused:railway","abandoned:railway")
         if t.get("railway") not in ("rail","narrow_gauge","construction","proposed","disused","abandoned") and not any(t.get(k) for k in lifecycle):return
@@ -124,6 +141,7 @@ class Rails(osmium.SimpleHandler):
             if len(p)>1 and p[0]==p[-1]:p.pop()
             if p:rings.append(p)
         if not rings:
+            if args.topology_v2:rejected_station_ids[f"osm-{kind}-{a.orig_id()}"]="invalid-area-location"
             invalid_stations[kind]+=1
             return
         p=max(rings,key=len)
@@ -170,6 +188,16 @@ if args.topology_v2:
     if len(raw_records) != sum(station_sources.values()):
         raise SystemExit("Duplicate raw station identity")
     audit["rawRecords"]=list(raw_records.values())
+    # No emitted area may mean a non-area way, unsupported relation, or failed
+    # assembly. This is explicit unresolved evidence, not a proven cause.
+    for key,kind in source_station_candidates.items():
+        if key not in raw_records and key not in rejected_station_ids:
+            if kind=="node":raise ValueError("Unaccounted station node")
+            rejected_station_ids[key]="no-emitted-area"
+    if set(source_station_candidates) != set(raw_records)|set(rejected_station_ids) or set(raw_records)&set(rejected_station_ids):
+        raise ValueError("Source station accounting mismatch")
+    audit["sourceStationCandidates"]=source_station_candidates
+    audit["rejectedStationIds"]=rejected_station_ids
     if args.baseline:
         if len(previous_stations)!=bm["stations"]:
             raise SystemExit("Baseline station count mismatch")
@@ -179,6 +207,9 @@ if args.topology_v2:
             "missingRaw":sorted(previous_ids-set(raw_records)),
             "missingFinal":sorted(previous_ids-final_ids),
             "addedFinal":sorted(final_ids-previous_ids)}
+        changes=retained_changes(station_index(previous_stations),station_index(stations))
+        audit["baselineCoverage"].update(retainedFinalChanges=changes,
+            reviewRequiredIds=[c["id"] for c in changes if c["review"]])
     write(out/"way-audit.json",way_audit)
 write(out/"station-audit.json",audit)
 write(out/"stations.json",stations)
