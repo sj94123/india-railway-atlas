@@ -91,6 +91,7 @@ class ExtractTopology(unittest.TestCase):
             subprocess.run([sys.executable,str(ROOT/"tools/topology_snapshot.py"),str(out),
                 "--allow-prototype","--allow-fixture","--write-overview"],check=True,cwd=ROOT)
             overview,metrics=validate(out,allow_prototype=True,allow_fixture=True)
+            self.assertEqual(validate(out,allow_prototype=True,allow_fixture=True,filtered_input=source)[1],metrics)
             self.assertEqual(metrics["runs"],5)
             self.assertEqual(metrics["sourceWaysWithRuns"],4)
             self.assertEqual(metrics["edges"],5)
@@ -143,6 +144,20 @@ class ExtractTopology(unittest.TestCase):
             mutate("adjacent-split",lambda root:alter_split(root,adjacent),"adjacent split")
             mutate("per-way-audit",lambda root:change(root,"way-audit.json",lambda rows:rows["10"]["invalid"].clear()),"per-way run audit")
             self.assertEqual(load("way-audit.json")["10"],{"vertices":5,"invalid":[2],"runs":[[0,2],[3,2]]})
+            mutate("missing-input-evidence",lambda root:change(root,"manifest.json",lambda m:m.pop("inputEvidence")),"input evidence")
+            mutate("missing-raw",lambda root:change(root,"station-audit.json",lambda a:a.pop("rawRecords")),"station records")
+            mutate("raw-id-mismatch",lambda root:change(root,"station-audit.json",lambda a:a["rawRecords"][1].__setitem__("id",99)),"station merge")
+            mutate("merge-conflicts",lambda root:change(root,"station-audit.json",lambda a:a["duplicate_representations_removed"][0]["conflicting_tags"].clear()),"conflict evidence")
+            mutate("unaccounted-raw",lambda root:change(root,"station-audit.json",lambda a:a["duplicate_representations_removed"].clear()),"unaccounted raw")
+            with self.assertRaisesRegex(ValueError,"external filtered input"):
+                broken=base/"nonfixture"
+                shutil.copytree(out,broken)
+                change(broken,"manifest.json",lambda m:m.__setitem__("fixture",False))
+                validate(broken,allow_prototype=True)
+            wrong_input=base/"wrong.pbf"
+            wrong_input.write_bytes(source.read_bytes()+b"x")
+            with self.assertRaisesRegex(ValueError,"filtered input evidence mismatch"):
+                validate(out,allow_prototype=True,allow_fixture=True,filtered_input=wrong_input)
             self.assertEqual(len(manifest["inputEvidence"]["filteredInputSha256"]),64)
             # Exercise explicit baseline without pretending it is real railway data.
             baseline=base/"pinned-legacy-baseline"
@@ -158,6 +173,18 @@ class ExtractTopology(unittest.TestCase):
             self.assertEqual(coverage["missingFinal"],["99"])
             self.assertEqual(coverage["addedFinal"],[])
             self.assertEqual(coverage["baseline"]["commit"],"a"*40)
+            opts=dict(allow_prototype=True,allow_fixture=True,check_overview=False,
+                      filtered_input=source,baseline=baseline,baseline_commit="a"*40)
+            validate(second,**opts)
+            with self.assertRaisesRegex(ValueError,"external pinned baseline"):
+                validate(second,allow_prototype=True,allow_fixture=True,check_overview=False)
+            change(second,"station-audit.json",lambda a:a["baselineCoverage"]["missingRaw"].clear())
+            with self.assertRaisesRegex(ValueError,"baseline identity coverage"):
+                validate(second,**opts)
+            change(second,"station-audit.json",lambda a:a["baselineCoverage"]["missingRaw"].append("99"))
+            (baseline/"stations.json").write_text("[]")
+            with self.assertRaisesRegex(ValueError,"baseline file evidence mismatch"):
+                validate(second,**opts)
             # The prototype refuses to overwrite an existing output or use the live data path.
             for target in (out,ROOT/"data"/"fixture"):
                 p=subprocess.run([sys.executable,str(ROOT/"scripts/extract.py"),str(source),

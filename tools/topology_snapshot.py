@@ -1,6 +1,8 @@
 """Isolated v2 snapshot checks. Not a production promotion mechanism."""
 import argparse
 import collections
+import copy
+import hashlib
 import json
 import math
 import pathlib
@@ -29,7 +31,93 @@ def number(value, bound):
     return type(value) in (int, float) and math.isfinite(value) and abs(value) <= bound
 
 
-def validate(root, *, allow_prototype=False, allow_fixture=False, check_overview=True):
+def digest(path):
+    with pathlib.Path(path).open("rb") as f:
+        return hashlib.file_digest(f, "sha256").hexdigest()
+
+
+def station_index(rows):
+    require(isinstance(rows, list), "invalid station records")
+    result = {}
+    for row in rows:
+        require(isinstance(row, dict) and "id" in row, "invalid station identity")
+        key = str(row["id"])
+        require(key not in result, "duplicate station identity")
+        require(isinstance(row.get("tags"), dict), "invalid station tags")
+        result[key] = row
+    return result
+
+
+def check_station_evidence(manifest, audit, stations, *, filtered_input, baseline, baseline_commit):
+    fixture = manifest["fixture"]
+    evidence = manifest.get("inputEvidence")
+    require(isinstance(evidence, dict)
+            and isinstance(evidence.get("filteredInputSha256"), str)
+            and re.fullmatch(r"[0-9a-f]{64}", evidence["filteredInputSha256"])
+            and type(evidence.get("filteredInputBytes")) is int
+            and evidence["filteredInputBytes"] > 0, "missing or invalid input evidence")
+    require(fixture or filtered_input is not None, "external filtered input required")
+    if filtered_input is not None:
+        source = pathlib.Path(filtered_input)
+        require(source.is_file() and source.stat().st_size == evidence["filteredInputBytes"]
+                and digest(source) == evidence["filteredInputSha256"], "filtered input evidence mismatch")
+    raw = station_index(audit.get("rawRecords"))
+    final = station_index(stations)
+    require(all(number(s.get("lat"),90) and number(s.get("lon"),180) for s in raw.values()),
+            "invalid raw station coordinates")
+    sources = collections.Counter(s.get("osm_type") for s in raw.values())
+    require(set(sources) <= {"node","way","relation"} and dict(sources) == audit.get("raw_station_sources"),
+            "raw station source count mismatch")
+    merges = audit.get("duplicate_representations_removed")
+    require(isinstance(merges,list), "missing station merge evidence")
+    replay = copy.deepcopy(raw)
+    removed = set()
+    for merge in merges:
+        kept, dropped = str(merge.get("kept")), str(merge.get("removed"))
+        require(kept in final and kept in raw and dropped in raw and dropped not in final
+                and dropped not in removed and kept != dropped, "invalid or repeated station merge")
+        require(merge.get("kept_raw") == raw[kept] and merge.get("removed_raw") == raw[dropped]
+                and merge.get("kept_before_merge") == replay[kept], "station merge raw evidence mismatch")
+        tags = replay[kept]["tags"]
+        other = raw[dropped]["tags"]
+        conflicts = {k:{"kept":tags[k],"removed":value} for k,value in other.items()
+                     if k in tags and tags[k] != value}
+        require(merge.get("conflicting_tags") == conflicts, "station merge conflict evidence mismatch")
+        for k,value in other.items():
+            tags.setdefault(k,value)
+        removed.add(dropped)
+    require(set(raw) == set(final) | removed and not (set(final) & removed),
+            "unaccounted raw station identities")
+    require(all(replay[k] == row for k,row in final.items()), "final station merge replay mismatch")
+    declared = manifest.get("baseline")
+    coverage = audit.get("baselineCoverage")
+    require(fixture or declared is not None, "missing baseline evidence")
+    if declared is None:
+        require(coverage is None and baseline is None and baseline_commit is None,
+                "unexpected baseline evidence")
+        return
+    require(isinstance(declared,dict) and isinstance(coverage,dict)
+            and coverage.get("baseline") == declared, "baseline evidence mismatch")
+    require(baseline is not None and isinstance(baseline_commit,str)
+            and re.fullmatch(r"[0-9a-f]{40}",baseline_commit)
+            and declared.get("commit") == baseline_commit, "external pinned baseline required")
+    baseline = pathlib.Path(baseline)
+    bm, bs = baseline / "manifest.json", baseline / "stations.json"
+    require(digest(bm) == declared.get("manifestSha256") and digest(bs) == declared.get("stationsSha256"),
+            "baseline file evidence mismatch")
+    old_manifest = read(bm)
+    require(old_manifest.get("topologySchemaVersion") in (None,1)
+            and not old_manifest.get("prototype") and not old_manifest.get("fixture"), "baseline is not legacy")
+    old = station_index(read(bs))
+    require(len(old) == old_manifest.get("stations") == audit.get("previous_records"),
+            "baseline station count mismatch")
+    require(coverage.get("missingRaw") == sorted(set(old)-set(raw))
+            and coverage.get("missingFinal") == sorted(set(old)-set(final))
+            and coverage.get("addedFinal") == sorted(set(final)-set(old)), "baseline identity coverage mismatch")
+
+
+def validate(root, *, allow_prototype=False, allow_fixture=False, check_overview=True,
+             filtered_input=None, baseline=None, baseline_commit=None):
     root = pathlib.Path(root)
     manifest = read(root / "manifest.json")
     require(manifest.get("topologySchemaVersion") == 2, "expected v2 manifest")
@@ -140,6 +228,8 @@ def validate(root, *, allow_prototype=False, allow_fixture=False, check_overview
     require(len({str(s["id"]) for s in stations}) == len(stations), "duplicate station identity")
     require(all(number(s.get("lat"), 90) and number(s.get("lon"), 180) for s in stations),
             "invalid station coordinates")
+    check_station_evidence(manifest, station_audit, stations, filtered_input=filtered_input,
+                           baseline=baseline, baseline_commit=baseline_commit)
     overview = build_overview(records)
     if check_overview:
         require(read(root / "overview.json") == overview, "overview differs from validated runs")
@@ -166,12 +256,17 @@ def main():
     p.add_argument("--allow-prototype", action="store_true")
     p.add_argument("--allow-fixture", action="store_true")
     p.add_argument("--write-overview", action="store_true")
+    p.add_argument("--filtered-input", type=pathlib.Path)
+    p.add_argument("--baseline", type=pathlib.Path)
+    p.add_argument("--baseline-commit")
     args = p.parse_args()
     if args.write_overview:
         live = pathlib.Path(__file__).resolve().parents[1] / "data"
         require(not args.root.resolve().is_relative_to(live.resolve()), "refuse live data writes")
     overview, metrics = validate(args.root, allow_prototype=args.allow_prototype,
-                                 allow_fixture=args.allow_fixture, check_overview=not args.write_overview)
+                                 allow_fixture=args.allow_fixture, check_overview=not args.write_overview,
+                                 filtered_input=args.filtered_input, baseline=args.baseline,
+                                 baseline_commit=args.baseline_commit)
     if args.write_overview:
         target = args.root / "overview.json"
         # No overwrite, including symlinks. Prototype only.

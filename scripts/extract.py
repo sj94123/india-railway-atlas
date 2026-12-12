@@ -167,6 +167,9 @@ old_codes={code(s) for s in previous_stations if code(s)}
 new_codes=set(by_code)-old_codes
 audit={"generated":datetime.datetime.now(datetime.timezone.utc).isoformat(),"previous_records":len(previous_stations),"raw_station_sources":dict(station_sources),"invalid_locations":dict(invalid_stations),"final_records":len(stations),"recovered_area_stations":recovered,"new_codes":sorted(new_codes),"missing_codes":[s for s in stations if not code(s)],"missing_names":[s for s in stations if not s["tags"].get("name")],"duplicate_representations_removed":duplicates,"ambiguous_codes":{c:v for c,v in by_code.items() if len(v)>1}}
 if args.topology_v2:
+    if len(raw_records) != sum(station_sources.values()):
+        raise SystemExit("Duplicate raw station identity")
+    audit["rawRecords"]=list(raw_records.values())
     if args.baseline:
         if len(previous_stations)!=bm["stations"]:
             raise SystemExit("Baseline station count mismatch")
