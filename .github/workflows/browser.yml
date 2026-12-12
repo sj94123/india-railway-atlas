@@ -50,8 +50,8 @@ jobs:
       - name: Pinned baseline railway coverage and synthetic comparison
         run: |
           python tests/test_railway_coverage.py -v
-          python tests/test_stage_candidate.py -v
           git fetch --no-tags --depth=1 origin 7a6e8504d40702ac2afa7b52cb787f3681dac608
+          python tests/test_stage_candidate.py -v
           python tools/railway_coverage.py --baseline data
       - run: npm install --no-save playwright@1.56.1
       - run: npx playwright install --with-deps chromium

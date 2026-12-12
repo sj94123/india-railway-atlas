@@ -64,9 +64,10 @@ def baseline_hashes(repo, baseline, revision):
     return {name: verified_bytes(baseline / name, sha) for name, sha in sorted(entries.items())}
 
 
-def expected_files(manifest):
+def expected_files(manifest, *, fixture=False):
     require(manifest.get("topologySchemaVersion") == 2 and manifest.get("prototype") is True
-            and manifest.get("fixture") is False, "nonfixture isolated v2 snapshot required")
+            and manifest.get("fixture") is fixture, "fixture isolated v2 snapshot required" if fixture
+            else "nonfixture isolated v2 snapshot required")
     cells = manifest["cells"]
     require(type(cells) is list and len(cells) == len(set(cells))
             and all(re.fullmatch(r"[0-9]+_[0-9]+", c) for c in cells), "invalid cells")
@@ -75,7 +76,7 @@ def expected_files(manifest):
             "provider.md5", "filter-evidence.json", "source-validation.json", "coverage.json"}
 
 
-def verify_bundle(bundle, expected_digest, *, revision, baseline_revision):
+def verify_bundle(bundle, expected_digest, *, revision, baseline_revision, allow_fixture=False):
     """Integrity preflight, not an authorization or graph acceptance."""
     require(SHA.fullmatch(expected_digest) and REV.fullmatch(revision)
             and REV.fullmatch(baseline_revision), "exact reviewed digests required")
@@ -83,21 +84,26 @@ def verify_bundle(bundle, expected_digest, *, revision, baseline_revision):
     require(not binding_path.is_symlink() and digest(binding_path) == expected_digest,
             "reviewed binding digest mismatch")
     binding = read(binding_path)
-    require(binding["schemaVersion"] == 1 and binding["status"] == "staged-not-accepted"
+    fixture = binding["status"] == "fixture-not-promotable"
+    require(not fixture or allow_fixture, "fixture bundle rejected; not promotable")
+    require(binding["schemaVersion"] == 1 and binding["status"] == ("fixture-not-promotable" if fixture else "staged-not-accepted")
             and binding["candidateCommit"] == revision and binding["baselineCommit"] == baseline_revision,
             "wrong staged revisions or status")
     manifest = read(bundle / "snapshot/manifest.json")
     hashes = inventory(bundle)
-    require(set(hashes) == expected_files(manifest) and hashes == binding["files"],
+    require(set(hashes) == expected_files(manifest, fixture=fixture) and hashes == binding["files"],
             "bundle file set or hash mismatch")
     source = binding["source"]
     url, checksum_url = source_urls(source["filename"])
+    if fixture:
+        url = checksum_url = None
     require(source["url"] == url and source["checksumUrl"] == checksum_url
             and source["providerMd5"] == provider_checksum((bundle / "provider.md5").read_text(), source["filename"])
-            and source["providerMd5Verified"] is True and SHA.fullmatch(source["sha256"]),
+            and source["providerMd5Verified"] is (not fixture) and SHA.fullmatch(source["sha256"])
+            and (not fixture or source.get("localFixtureChecksumVerified") is True),
             "provider evidence mismatch")
     f = read(bundle / "filter-evidence.json")
-    require(f["fixture"] is False and f["upstream"]["url"] == url
+    require(f["fixture"] is fixture and f["upstream"]["url"] == url
             and f["upstream"]["sha256"] == source["sha256"]
             and f["upstream"]["bytes"] == source["bytes"]
             and f["filtered"]["sha256"] == manifest["inputEvidence"]["filteredInputSha256"]
@@ -118,13 +124,15 @@ def verify_bundle(bundle, expected_digest, *, revision, baseline_revision):
     return binding
 
 
-def stage(source, checksum, name, output, revision):
+def stage(source, checksum, name, output, revision, *, fixture=False):
     source, checksum, output = (p.resolve() for p in (source, checksum, output))
     require(not output.is_relative_to(ROOT) and not output.exists(), "fresh output outside checkout required")
     require(REV.fullmatch(revision) and git(ROOT, "rev-parse", "HEAD").decode().strip() == revision,
             "candidate checkout revision mismatch")
     require(not git(ROOT, "status", "--porcelain", "--untracked-files=no"), "dirty tracked checkout")
     url, checksum_url = source_urls(name)
+    if fixture:
+        url = checksum_url = None
     require(source.name == name, "source filename mismatch")
     checksum_text = checksum.read_text(encoding="ascii")
     expected_md5 = provider_checksum(checksum_text, name)
@@ -137,13 +145,13 @@ def stage(source, checksum, name, output, revision):
     (bundle / "provider.md5").write_text(checksum_text, encoding="ascii")
     filtered = output / "rail.osm.pbf"
     evidence = filter_candidate(source, filtered, bundle / "filter-evidence.json",
-                                source_sha, source_url=url)
+                                source_sha, source_url=url, fixture=fixture)
     require(md5(source) == expected_md5 and digest(source) == source_sha, "upstream bytes changed")
     snapshot = bundle / "snapshot"
     subprocess.run([sys.executable, str(ROOT / "scripts/extract.py"), str(filtered), "--topology-v2",
                     "--output", str(snapshot), "--baseline", str(ROOT / "data"),
-                    "--baseline-commit", PINNED_BASELINE], cwd=ROOT, check=True)
-    overview, metrics = validate(snapshot, allow_prototype=True, check_overview=False,
+                    "--baseline-commit", PINNED_BASELINE, *(["--fixture"] if fixture else [])], cwd=ROOT, check=True)
+    overview, metrics = validate(snapshot, allow_prototype=True, allow_fixture=fixture, check_overview=False,
                                  filtered_input=filtered, baseline=ROOT / "data", baseline_commit=PINNED_BASELINE)
     write(snapshot / "overview.json", overview)
     require(read(snapshot / "overview.json") == overview, "overview serialization mismatch")
@@ -153,17 +161,18 @@ def stage(source, checksum, name, output, revision):
     require(baseline_hashes(ROOT, ROOT / "data", PINNED_BASELINE) == base, "baseline changed")
     require(evidence["filtered"]["sha256"] == digest(filtered), "filtered bytes changed")
     hashes = inventory(bundle)
-    require(set(hashes) == expected_files(read(snapshot / "manifest.json")), "unexpected candidate files")
-    binding = {"schemaVersion": 1, "status": "staged-not-accepted", "candidateCommit": revision,
+    require(set(hashes) == expected_files(read(snapshot / "manifest.json"), fixture=fixture), "unexpected candidate files")
+    binding = {"schemaVersion": 1, "status": "fixture-not-promotable" if fixture else "staged-not-accepted", "candidateCommit": revision,
                "baselineCommit": PINNED_BASELINE, "baselineSha256": base,
                "source": {"filename": name, "url": url, "checksumUrl": checksum_url,
-                          "providerMd5": expected_md5, "providerMd5Verified": True,
+                          "providerMd5": expected_md5, providerMd5Verified": not fixture,
+                          **({"localFixtureChecksumVerified": True} if fixture else {}),
                           "sha256": source_sha, "bytes": source.stat().st_size},
                "files": hashes}
     write(bundle / "candidate-binding.json", binding)
     binding_sha = digest(bundle / "candidate-binding.json")
-    verify_bundle(bundle, binding_sha, revision=revision, baseline_revision=PINNED_BASELINE)
-    print("STAGED ONLY; NOT ACCEPTED:", binding_sha, flush=True)
+    verify_bundle(bundle, binding_sha, revision=revision, baseline_revision=PINNED_BASELINE, allow_fixture=fixture)
+    print("FIXTURE; NEVER PROMOTABLE:" if fixture else "STAGED ONLY; NOT ACCEPTED:", binding_sha, flush=True)
 
 
 def main():
@@ -174,16 +183,18 @@ def main():
         s.add_argument("--" + key, type=pathlib.Path, required=True)
     s.add_argument("--name", required=True)
     s.add_argument("--revision", required=True)
+    s.add_argument("--fixture", action="store_true", help="Local synthetic input only; never promotable")
     v = sub.add_parser("verify")
     v.add_argument("--bundle", type=pathlib.Path, required=True)
     v.add_argument("--binding-sha256", required=True)
     v.add_argument("--revision", required=True)
     v.add_argument("--baseline-revision", required=True)
+    v.add_argument("--allow-fixture", action="store_true", help="Inspect nonpromotable fixture only")
     a = p.parse_args()
     if a.mode == "stage":
-        stage(a.source, a.checksum, a.name, a.output, a.revision)
+        stage(a.source, a.checksum, a.name, a.output, a.revision, fixture=a.fixture)
     else:
-        verify_bundle(a.bundle, a.binding_sha256, revision=a.revision, baseline_revision=a.baseline_revision)
+        verify_bundle(a.bundle, a.binding_sha256, revision=a.revision, baseline_revision=a.baseline_revision, allow_fixture=a.allow_fixture)
         print("Integrity preflight passed; no publication authorized")
 
 
