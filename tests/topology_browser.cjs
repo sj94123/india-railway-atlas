@@ -105,6 +105,103 @@ const station=(p,ref)=>({id:p[0],osm_type:'node',lat:p[1],lon:p[2],tags:{railway
   assert.match(await p.locator('#projectMapStatus').innerText(),/construction alignment not verified/);
   assert.deepEqual(await p.evaluate(()=>projectCorridorLayer.getLayers()[0].getLatLngs().map(q=>[q.lat,q.lng])),path);
   await p.locator('#atlasclear').click();assert.equal(await p.evaluate(()=>projectCorridorLayer.getLayers().length),0);
+
+ // Fresh browser pages isolate cache and preserve actual fetch, graph and click handlers.
+ async function failedSelection({localRows=main,ss=stations,remote='none',action,expected}){
+  const page=await browser.newPage({viewport:{width:1280,height:900}});
+  const pageErrors=[];page.on('pageerror',e=>pageErrors.push(e.message));
+  let release,started=false;
+  const gate=new Promise(resolve=>{release=resolve});
+  try{
+   await page.route('**/data/**',async r=>{
+    const file=new URL(r.request().url()).pathname.split('/').pop();
+    if(file==='22_76.json'){
+     started=true;
+     if(remote==='missing')return r.fulfill({status:503,body:'fixture unavailable'});
+     if(remote==='pending')await gate;
+     return r.fulfill({contentType:'application/json',body:'[]'});
+    }
+    const value=file==='manifest.json'?{topologySchemaVersion:2,fixture:true,prototype:true,generated:'2026-01-01',stations:ss.length,cells:remote==='none'?['22_75']:['22_75','22_76']}:file==='stations.json'?ss:file==='overview.json'?localRows.map(w=>({...w,geometry:w.geometry.map(q=>[q.lat,q.lon])})):file==='22_75.json'?localRows:null;
+    return value===null?r.abort():r.fulfill({contentType:'application/json',body:JSON.stringify(value)});
+   });
+   await page.goto(process.env.ATLAS_URL,{waitUntil:'domcontentloaded'});
+   await page.waitForFunction(()=>document.querySelector('#mapstatus').textContent.includes('All India'));
+   await page.evaluate(()=>map.setView([22.71,75.86],14,{animate:false}));
+   await page.waitForFunction(()=>document.querySelector('#mapstatus').textContent.includes('hosted OSM data'));
+   // Observe real async handler completion without substituting its implementation.
+   await page.evaluate(()=>{
+    window.sectionTasks=[];window.projectTasks=[];
+    const sectionHandler=selectTappedSection,projectHandler=traceTopologyProject;
+    selectTappedSection=(...args)=>{const task=sectionHandler(...args);window.sectionTasks.push(task);return task};
+    traceTopologyProject=(...args)=>{const task=projectHandler(...args);window.projectTasks.push(task);return task};
+   });
+   await page.locator('#tapMode').selectOption('section');
+   const clickTrack=async(lat=22.7,lon=75.855)=>{
+    const q=await page.evaluate(([lat,lon])=>{const p=map.latLngToContainerPoint([lat,lon]),r=map.getContainer().getBoundingClientRect();return {x:p.x+r.left,y:p.y+r.top}},[lat,lon]);
+    await page.mouse.click(q.x,q.y);
+   };
+   const waitTasks=async(kind,n)=>{
+    await page.waitForFunction(([kind,n])=>window[kind].length===n,[kind,n]);
+    await page.evaluate(kind=>Promise.all(window[kind]),kind);
+   };
+   const noFull=async()=>{
+    assert.equal(await page.evaluate(()=>routeLayer.getLayers().length),0);
+    assert.equal(await page.evaluate(()=>projectCorridorLayer.getLayers().length),0);
+    assert.doesNotMatch(await page.locator('#routeStatus').innerText(),/km mapped (?:section|path)/);
+    assert.equal(await page.locator('.leaflet-popup-content').filter({hasText:'Clicked-edge mapped station section'}).count(),0);
+   };
+   if(action==='project-cancel'){
+    await page.evaluate(()=>document.querySelector('[data-corridor="12"]').click());
+    await page.waitForFunction(()=>window.projectTasks.length===1);
+    await page.waitForFunction(()=>document.querySelector('#projectMapStatus').textContent.includes('Tracing existing'));
+    // Mode change is a real selection action, cancelling the prior corridor.
+    await page.locator('#tapMode').selectOption('segment');
+    release();await waitTasks('projectTasks',1);
+    assert.match(await page.locator('#projectMapStatus').innerText(),/corridor cleared/i);
+    await noFull();
+   }else{
+    await clickTrack();await page.waitForFunction(()=>window.sectionTasks.length===1);
+    if(remote==='pending'){
+     await page.waitForFunction(()=>document.querySelector('#routeStatus').textContent.includes('Tracing clicked-edge'));
+     if(action==='new-click'){
+      await clickTrack(22.72,75.855);
+      await page.waitForFunction(()=>window.sectionTasks.length===2);
+     }else if(action==='reset')await page.locator('#routeReset').click();
+     else await page.locator('#atlasclear').click();
+     release();await waitTasks('sectionTasks',action==='new-click'?2:1);
+    }else await waitTasks('sectionTasks',1);
+    await noFull();
+    if(expected){
+     assert.match(await page.locator('#routeStatus').innerText(),expected);
+     await page.locator('.leaflet-popup-content').filter({hasText:'Mapped railway segment'}).waitFor();
+    }else{
+     assert.match(await page.locator('#routeStatus').innerText(),/Enter two exact station/);
+     assert.equal(await page.locator('.leaflet-popup-content').count(),0);
+    }
+    if(remote==='missing'){
+     await page.evaluate(()=>document.querySelector('[data-corridor="12"]').click());
+     await waitTasks('projectTasks',1);
+     assert.match(await page.locator('#projectMapStatus').innerText(),/Corridor data unavailable; endpoint references only/);
+     assert.doesNotMatch(await page.locator('#projectMapStatus').innerText(),/km existing railway reference/);
+     await noFull();
+    }
+   }
+   if(remote!=='none')assert.equal(started,true,'expected actual remote tile request');
+   assert.deepEqual(pageErrors,[]);
+  }finally{release();await page.close()}
+ }
+ await failedSelection({remote:'missing',expected:/Individual segment only; section data unavailable/});
+ await failedSelection({localRows:[main[0]],expected:/section unresolved \(dead-end\)/});
+ const area={...stations[0],id:'osm-way-999',osm_type:'way'};
+ const near=way(99,[[901,22.6999,75.85],[902,22.69,75.85]]);
+ await failedSelection({localRows:[...main,near],ss:[area,stations[1]],expected:/section unresolved \(attachment-ambiguous\)/});
+ await failedSelection({remote:'pending',action:'clear'});
+ await failedSelection({remote:'pending',action:'reset'});
+ const isolated=way(98,[[911,22.72,75.85],[912,22.72,75.86]]);
+ await failedSelection({localRows:[...main,isolated],remote:'pending',action:'new-click',expected:/section unresolved \(dead-end\)/});
+ await failedSelection({remote:'pending',action:'project-cancel'});
+ console.log('PASS actual v2 UI missing tile, dead end, ambiguous station, pending clear/reset/new click, project failure/cancellation (synthetic fixture)');
+
   assert.deepEqual(errors,[]);
   console.log('PASS actual v2 UI route, clicked-edge section, individual segment, existing corridor reference, node/gauge/lifecycle/network/ambiguity, endpoint completeness and bounded corridor loading fixtures (synthetic data, not production)');
  }finally{await browser.close();}
