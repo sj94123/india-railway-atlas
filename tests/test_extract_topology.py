@@ -225,5 +225,77 @@ class ExtractTopology(unittest.TestCase):
                 self.assertNotEqual(p.returncode,0)
             print(json.dumps({"measurement":"synthetic actual v2 PBF tiles only","rawBytes":raw_bytes,"gzipBytes":gzip_bytes,"runs":len(records),"tileDuplicateCopies":copies}))
 
+    def test_independent_station_fields_and_area_outcomes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = pathlib.Path(tmp)
+            source, out = base/"areas.osm.pbf", base/"v2"
+            with osmium.SimpleWriter(str(source)) as writer:
+                for nid, lon, lat, tags in [
+                    (1,77.0,22.0,{"railway":"station","ref":"NODE","name":"Node fixture","network":"Fixture"}),
+                    (2,77.1,22.0,{}),(3,77.1,22.1,{}),(4,77.0,22.1,{}),
+                    (5,77.2,22.0,{}),(6,77.3,22.0,{}),(7,77.3,22.1,{}),(8,77.2,22.1,{})
+                ]:
+                    writer.add_node(osmium.osm.mutable.Node(id=nid,location=(lon,lat),tags=tags))
+                for wid, nodes, tags in [
+                    (10,[1,2],{"railway":"rail"}),
+                    (20,[1,2,3,4,1],{"railway":"station","area":"yes","ref":"AREA"}),
+                    (21,[5,6,7,8,5],{}),
+                    (22,[2,3],{"railway":"halt","ref":"UNRESOLVED"})
+                ]:
+                    writer.add_way(osmium.osm.mutable.Way(id=wid,nodes=nodes,tags=tags))
+                writer.add_relation(osmium.osm.mutable.Relation(id=30,
+                    members=[("w",21,"outer")],
+                    tags={"type":"multipolygon","railway":"station","ref":"REL","name":"Relation fixture"}))
+            subprocess.run([sys.executable,str(ROOT/"scripts/extract.py"),str(source),
+                "--topology-v2","--fixture","--output",str(out)],check=True,cwd=ROOT)
+            opts = dict(allow_prototype=True,allow_fixture=True,check_overview=False,
+                        filtered_input=source)
+            _, metrics = validate(out, **opts)
+            audit = json.loads((out/"station-audit.json").read_text())
+            self.assertEqual(audit["sourceStationCandidates"],
+                {"1":"node","osm-way-20":"way","osm-way-22":"way","osm-relation-30":"relation"})
+            self.assertEqual(audit["rejectedStationIds"],{"osm-way-22":"no-emitted-area"})
+            self.assertEqual(metrics["unresolvedStationAreas"],["osm-way-22"])
+            self.assertEqual({str(s["id"]) for s in audit["rawRecords"]},
+                             {"1","osm-way-20","osm-relation-30"})
+
+            def attack(name, edit, message):
+                root=base/name
+                shutil.copytree(out,root)
+                a=json.loads((root/"station-audit.json").read_text())
+                rows=json.loads((root/"stations.json").read_text())
+                m=json.loads((root/"manifest.json").read_text())
+                edit(a,rows,m)
+                for filename,obj in [("station-audit.json",a),("stations.json",rows),("manifest.json",m)]:
+                    (root/filename).write_text(json.dumps(obj))
+                # The altered evidence is internally consistent; external input must reject it.
+                validate(root,allow_prototype=True,allow_fixture=True,check_overview=False)
+                with self.assertRaisesRegex(ValueError,message):
+                    validate(root,**opts)
+
+            def fabricate_rejection(a,rows,m,key,kind,reason):
+                a["rawRecords"]=[s for s in a["rawRecords"] if str(s["id"])!=key]
+                rows[:]=[s for s in rows if str(s["id"])!=key]
+                del a["raw_station_sources"][kind]
+                a["rejectedStationIds"][key]=reason
+                a["final_records"]=m["stations"]=len(rows)
+
+            attack("false-node-rejection",lambda a,s,m:fabricate_rejection(
+                a,s,m,"1","node","invalid-node-location"),"independent source station rejection")
+            attack("false-area-rejection",lambda a,s,m:fabricate_rejection(
+                a,s,m,"osm-relation-30","relation","no-emitted-area"),"independent source station rejection")
+
+            def alter_fields(a,rows,m,key):
+                for seq in (a["rawRecords"],rows):
+                    row=next(s for s in seq if str(s["id"])==key)
+                    row["lat"]+=0.01
+                    row["tags"]["network"]="Fabricated network"
+
+            attack("changed-node",lambda a,s,m:alter_fields(a,s,m,"1"),
+                   "independent source station fields")
+            attack("changed-area",lambda a,s,m:alter_fields(a,s,m,"osm-way-20"),
+                   "independent source station fields")
+
+
 if __name__=="__main__":
     unittest.main()

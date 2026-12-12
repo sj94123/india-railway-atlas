@@ -80,22 +80,83 @@ def retained_changes(old, current):
     return changes
 
 
+# Explicit v2 station projection; independent of extractor module/import side effects.
+SOURCE_STATION_TAGS = (
+    "name","ref","railway:ref","railway","tracks","gauge","electrified","voltage",
+    "frequency","maxspeed","service","construction","proposed","construction:railway",
+    "proposed:railway","usage","station","public_transport","network","operator",
+    "name:en","railway:station_category","bridge","tunnel","layer","disused",
+    "abandoned","disused:railway","abandoned:railway",
+)
+
+
 def enumerate_source_stations(path):
-    """Independent filtered-PBF tag enumeration, without area assembly or dedup."""
+    """Re-read source primitives and assembled areas, not the candidate audit.
+
+    Area coordinates reproduce the documented vertex-mean display convention;
+    they are not independent surveying evidence or station attachment locations.
+    """
     import osmium
-    result = {}
+    candidates, emitted, rejected = {}, {}, {}
+
+    def projection(obj):
+        return {key: obj.tags[key] for key in SOURCE_STATION_TAGS if key in obj.tags}
+
     class Source(osmium.SimpleHandler):
         def record(self, obj, kind):
             if obj.tags.get("railway") not in ("station","halt"):
-                return
+                return None
             key = str(obj.id) if kind == "node" else f"osm-{kind}-{obj.id}"
-            require(key not in result, "duplicate source station identity")
-            result[key] = kind
-        def node(self,n): self.record(n,"node")
-        def way(self,w): self.record(w,"way")
-        def relation(self,r): self.record(r,"relation")
-    Source().apply_file(str(path))
-    return result
+            require(key not in candidates, "duplicate source station identity")
+            candidates[key] = kind
+            return key
+
+        def node(self, n):
+            key = self.record(n, "node")
+            if key is None:
+                return
+            if not n.location.valid():
+                rejected[key] = "invalid-node-location"
+                return
+            emitted[key] = {"id": n.id, "osm_type": "node",
+                            "lat": round(n.location.lat, 6), "lon": round(n.location.lon, 6),
+                            "tags": projection(n)}
+
+        def way(self, w):
+            self.record(w, "way")
+
+        def relation(self, r):
+            self.record(r, "relation")
+
+        def area(self, a):
+            if a.tags.get("railway") not in ("station","halt"):
+                return
+            kind = "way" if a.from_way() else "relation"
+            key = f"osm-{kind}-{a.orig_id()}"
+            require(key not in emitted and key not in rejected, "duplicate source station area")
+            rings = []
+            for ring in a.outer_rings():
+                points = [(n.lat,n.lon) for n in ring if n.location.valid()]
+                if len(points) > 1 and points[0] == points[-1]:
+                    points = points[:-1]
+                if points:
+                    rings.append(points)
+            if not rings:
+                rejected[key] = "invalid-area-location"
+                return
+            points = max(rings,key=len)
+            emitted[key] = {"id": key, "osm_type": kind,
+                            "lat": round(sum(p[0] for p in points)/len(points),6),
+                            "lon": round(sum(p[1] for p in points)/len(points),6),
+                            "tags": projection(a)}
+
+    Source().apply_file(str(path), locations=True, idx="flex_mem")
+    require((set(emitted) | set(rejected)) <= set(candidates),
+            "source area without station candidate")
+    for key in set(candidates) - set(emitted) - set(rejected):
+        require(candidates[key] != "node", "unaccounted source node")
+        rejected[key] = "no-emitted-area"
+    return candidates, emitted, rejected
 
 
 def check_station_evidence(manifest, audit, stations, *, filtered_input, baseline, baseline_commit):
@@ -132,8 +193,11 @@ def check_station_evidence(manifest, audit, stations, *, filtered_input, baselin
                 (("invalid-node-location",) if kind == "node" else
                  ("invalid-area-location","no-emitted-area")), "invalid station rejection reason")
     if filtered_input is not None:
-        require(candidates == enumerate_source_stations(filtered_input),
+        source_candidates, source_raw, source_rejected = enumerate_source_stations(filtered_input)
+        require(candidates == source_candidates,
                 "independent source station enumeration mismatch")
+        require(rejected == source_rejected, "independent source station rejection mismatch")
+        require(raw == source_raw, "independent source station fields mismatch")
     merges = audit.get("duplicate_representations_removed")
     require(isinstance(merges,list), "missing station merge evidence")
     replay = copy.deepcopy(raw)
@@ -306,7 +370,9 @@ def validate(root, *, allow_prototype=False, allow_fixture=False, check_overview
         require(read(root / "overview.json") == overview, "overview differs from validated runs")
     return overview, {"sourceWaysWithRuns": len(way_indices), "runs": len(records),
                       "edges": sum(len(w["geometry"]) - 1 for w in records.values()),
-                      "nodes": len(nodes), "stations": len(stations), "cells": len(cells)}
+                      "nodes": len(nodes), "stations": len(stations), "cells": len(cells),
+                      "unresolvedStationAreas": sorted(k for k, reason in
+                          station_audit["rejectedStationIds"].items() if reason == "no-emitted-area")}
 
 
 def build_overview(records):
