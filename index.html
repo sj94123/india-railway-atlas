@@ -53,26 +53,11 @@ const routeLayer=L.layerGroup().addTo(map);
 const stationIdentityCache=new WeakMap();
 function stationIdentity(s){
  if(stationIdentityCache.has(s))return stationIdentityCache.get(s);
- const t=s.tags||{},norm=v=>String(v||'').trim().toLowerCase().replace(/\s+/g,' '),labels=new Set();
- const zones=new Set('nr wr sr scr ecr nwr nfr er cr ner swr ncr ser wcr ecor secr kr ir'.split(' '));
- const irNames=new Set(['indian railway','indian railways','konkan railway',...['northern','western','southern','eastern','central','north central','north eastern','north western','northeast frontier','south central','south eastern','south western','south east central','west central','east coast','east central'].flatMap(d=>[d+' railway',d+' railways'])]);
- for(const val of [norm(t.network),norm(t.operator)]){
-  if((/\b(?:pakistan|bangladesh|nepal|sri lanka)\b/.test(val)&&/rail|ministry/.test(val))||val.includes('বাংলাদেশ রেল'))labels.add('cross_border_network');
-  else if(val.includes('suburban'))labels.add('suburban');
-  else if(val.includes('metro')||['gmrc','mahametro','pmrda'].includes(val))labels.add('metro');
-  else if(zones.has(val)||irNames.has(val))labels.add('ir');
-  else if(['rapidx','namo bharat','national capital region transport corporation','dfccil','bhakra railways','bhakra beas management board (bbmb)'].includes(val))labels.add('other');
- }
- const mode=norm(t.station);
- if(['subway','metro'].includes(mode))labels.add('metro');
- else if(['light_rail','monorail'].includes(mode))labels.add('other');
- const scopes=[...labels],conflict=scopes.length>1&&!(labels.size===2&&labels.has('ir')&&labels.has('suburban'));
- const scope=conflict?'unknown':labels.has('suburban')?'suburban':scopes[0]||'unknown';
+ const t=s.tags||{},norm=v=>String(v||'').trim().toLowerCase().replace(/\s+/g,' '),{scope,conflict,blocked}=AtlasTopology.networkScope(t);
  const stop=['stop_position','platform'].includes(norm(t.public_transport));
  const refs=['railway:ref','ref'].filter(k=>String(t[k]||'').trim()).map(k=>{const raw=String(t[k]),value=raw.trim().toUpperCase();return {tag:k,raw,value,candidate:/^[A-Z][A-Z0-9]{0,7}$/.test(value)&&!(stop&&k==='ref')}});
  const codes=[...new Set(refs.filter(r=>r.candidate).map(r=>r.value))],names=[...new Set([t['name:en'],t.name].map(v=>String(v||'').trim()).filter(Boolean))];
  const refConflict=refs.length>1&&refs[0].value!==refs[1].value;
- const blocked=conflict||['metro','other','cross_border_network'].includes(scope);
  const description=conflict?'Conflicting network tags':({ir:'Indian Railways tags',suburban:'Suburban tags',metro:'Metro tags',other:'Other network tags',cross_border_network:'Foreign network tags',unknown:'Network unverified'})[scope];
  const reason=blocked?description+' — routing unsupported':scope==='unknown'?'Network unverified — provisional mapped path only':'Mapped rail routing; not official verification';
  const value={scope,conflict,description,reason,blocked,refs,codes,names,refConflict,stop};stationIdentityCache.set(s,value);return value;
@@ -116,12 +101,12 @@ async function selectTopologyRoute(a,b,token){
   const r=await AtlasTopology.loadRoute(manifest,a,b,k=>staticJSON(k+'.json'),{active:()=>token===routeVersion});
   if(token!==routeVersion||r.status==='cancelled')return;
   if(r.status!=='ok'){
-   const detail={'attachment-missing':'Station could not be attached within 500 m','attachment-ambiguous':'Ambiguous station attachment; no route drawn','attachment-conflict':'Station node evidence conflicts; no route drawn','no-path':'No connected mapped node-ID path in loaded data'}[r.detail||r.status]||'No connected path';
+   const detail={'attachment-missing':'Station could not be attached within 500 m','attachment-ambiguous':'Ambiguous station attachment; no route drawn','attachment-conflict':'Station node evidence conflicts; no route drawn','attachment-network-blocked':'Unsupported or conflicting station network','endpoint-neighborhood-incomplete':'Endpoint attachment neighborhoods incomplete; no route drawn','no-path':'No connected mapped node-ID path in loaded data'}[r.detail||r.status]||'No connected path';
    $('routeStatus').textContent=(r.status==='incomplete'?'Search incomplete (48-tile bound); ': '')+detail+' · '+r.loaded+'/'+r.total+' tiles; no straight-line substitute.';
    return;
   }
   selected=null;highlight.clearLayers();const line=L.polyline(r.points,{color:'#e49b00',weight:6,opacity:.95,interactive:false}).addTo(routeLayer);line.bringToFront();
-  const label=stationName(a)+' – '+stationName(b),evidence=[r.bounded?'bounded search; not nationwide shortest':'all available tiles searched',r.unknownGauge?'unknown gauge evidence':'gauge '+(r.gauge||'unknown'),...r.attachments.map(x=>x.mode+' ('+Math.round(x.metres)+' m)'), 'not official mileage'].join(' · ');
+  const label=stationName(a)+' – '+stationName(b),evidence=[r.bounded?'bounded search; not nationwide shortest':'all available tiles searched',r.unknownGauge?'unknown gauge evidence':'gauge '+(r.gauge||'unknown'),r.unknownNetwork?'network tags unverified on part of path':'IR/suburban network tags (not official verification)',...r.attachments.map(x=>x.mode+' ('+Math.round(x.metres)+' m)'), 'not official mileage'].join(' · ');
   $('routeStatus').textContent=label+' · '+r.km.toFixed(2)+' km mapped path · '+evidence;
   map.fitBounds(line.getBounds(),{padding:[35,35],maxZoom:12});if(innerWidth<=700)$('panel').classList.add('closed');
   L.popup().setLatLng(r.points[Math.floor(r.points.length/2)]).setContent('<b>'+esc(label)+'</b><p>Connected node-ID mapped railway: '+r.km.toFixed(2)+' km</p><small>'+esc(evidence)+'</small>').openOn(map);return r;

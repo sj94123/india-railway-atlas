@@ -25,20 +25,24 @@ const station=(p,ref)=>({id:p[0],osm_type:'node',lat:p[1],lon:p[2],tags:{railway
   const path=await p.evaluate(()=>routeLayer.getLayers()[0].getLatLngs().map(q=>[q.lat,q.lng]));
   assert.deepEqual(path,[a,b,c,d].map(q=>q.slice(1)));
   assert.match(await p.locator('#routeStatus').innerText(),/shared station node/);
+  assert.match(await p.locator('#routeStatus').innerText(),/network tags unverified on part of path/);
   await p.locator('#atlasclear').click();assert.equal(await p.evaluate(()=>routeLayer.getLayers().length),0);
   const result=await p.evaluate(({main,a,b,c,d,stations})=>{
    const route=(ways,ss=stations)=>AtlasTopology.route(ways,ss[0],ss[1]);
    const make=(id,points,tags={},run=0)=>({id,run,tags:{railway:'rail',gauge:'1676',...tags},geometry:points.map((q,i)=>({nodeId:String(q[0]),lat:q[1],lon:q[2],vertexIndex:run+i}))});
    const disconnected=[main[0],make(11,[[999,b[1],b[2]],c]),main[2]];
    const badGauge=[main[0],make(11,[b,c],{gauge:''}),make(12,[c,d],{gauge:'1000'})];
+   const networkCases={};for(const tags of [{network:'Delhi Metro'},{operator:'Pakistan Railways'},{network:'IR',operator:'DFCCIL'},{network:'IR',operator:'Mumbai Suburban'}])networkCases[JSON.stringify(tags)]=route([main[0],make(11,[b,c],tags),main[2]]).status;
+   const unknownNetwork=route(main).unknownNetwork;
    const ambiguous={id:'osm-way-9',osm_type:'way',lat:a[1],lon:a[2],tags:{railway:'station'}};
    let mixed=false,conflict=false;
    try{route([main[0],{...main[1],geometry:[...main[1].geometry.slice(0,1),null]}])}catch{mixed=true}
    try{route([main[0],make(10,[a,c]),...main.slice(1)])}catch{conflict=true}
-   return {disconnected:route(disconnected).status,badGauge:route(badGauge).status,siding:route([main[0],make(11,[b,c],{service:'siding'}),main[2]]).status,lifecycle:route([main[0],make(11,[b,c],{'disused:railway':'rail'}),main[2]]).status,duplicate:route([...main,main[0]]).points,ambiguous:route([...main,make(99,[[901,a[1],a[2]],[902,a[1]-.01,a[2]]])],[ambiguous,stations[1]]).status,split:route([make(10,[a,b]),make(10,[c,d],{},3)]).status,mixed,conflict};
+   return {disconnected:route(disconnected).status,badGauge:route(badGauge).status,siding:route([main[0],make(11,[b,c],{service:'siding'}),main[2]]).status,lifecycle:route([main[0],make(11,[b,c],{'disused:railway':'rail'}),main[2]]).status,duplicate:route([...main,main[0]]).points,ambiguous:route([...main,make(99,[[901,a[1],a[2]],[902,a[1]-.01,a[2]]])],[ambiguous,stations[1]]).status,split:route([make(10,[a,b]),make(10,[c,d],{},3)]).status,mixed,conflict,networkCases,unknownNetwork};
   },{main,a,b,c,d,stations});
   assert.deepEqual(result.duplicate,path);for(const k of ['disconnected','badGauge','siding','lifecycle','split'])assert.equal(result[k],'no-path',k);
   assert.equal(result.ambiguous,'attachment-ambiguous');assert.ok(result.mixed&&result.conflict);
+  assert.deepEqual(Object.values(result.networkCases),['no-path','no-path','no-path','ok']);assert.equal(result.unknownNetwork,true);
   const expanded=await p.evaluate(async({main,stations})=>{
    const keys=['22_75',...Array.from({length:8},(_,i)=>'22_'+(76+i))];let calls=[];
    const r=await AtlasTopology.loadRoute({cells:keys},...stations,async k=>{calls.push(k);return k==='22_75'?[main[0]]:k==='22_83'?main.slice(1):[]});
@@ -46,6 +50,28 @@ const station=(p,ref)=>({id:p[0],osm_type:'node',lat:p[1],lon:p[2],tags:{railway
    return {status:r.status,calls,points:r.points,bounded:bounded.status,count:bounded.loaded};
   },{main,stations});
   assert.equal(expanded.status,'ok');assert.deepEqual(expanded.points,path);assert.equal(expanded.calls.length,9);assert.equal(expanded.bounded,'incomplete');assert.equal(expanded.count,48);
+  const ordering=await p.evaluate(async()=>{
+   const A={id:501,osm_type:'node',lat:20.5,lon:70.5,tags:{network:'IR'}},B={id:502,osm_type:'node',lat:29.5,lon:79.5,tags:{network:'IR'}};
+   const cells=Array.from({length:100},(_,i)=>(20+Math.floor(i/10))+'_'+(70+i%10));
+   const called=[];const bounded=await AtlasTopology.loadRoute({cells},A,B,async k=>{called.push(k);return []});
+   const s={id:601,osm_type:'node',lat:22.7,lon:75.99995,tags:{network:'IR'}},z={id:604,osm_type:'node',lat:22.71,lon:75.99,tags:{network:'IR'}};
+   const real=[601,22.7,76.00005],east=[602,22.71,76.00005],west=[603,22.7,75.9999],dest=[604,z.lat,z.lon];
+   const make=(id,points)=>({id,run:0,tags:{railway:'rail',gauge:'1676',network:'IR'},geometry:points.map((q,i)=>({nodeId:String(q[0]),lat:q[1],lon:q[2],vertexIndex:i}))});
+   const bridge=make(701,[east,dest]),alternate=make(702,[west,dest]),direct=make(703,[real,east]);
+   const data={'22_75':[alternate,bridge],'22_76':[bridge,direct]};
+   const m={cells:['22_75','22_76']},load=k=>Promise.resolve(data[k]);
+   const result=await AtlasTopology.loadRoute(m,s,z,load);
+   const reversed=await AtlasTopology.loadRoute({cells:[...m.cells].reverse()},s,z,load);
+   const partial=await AtlasTopology.loadRoute(m,s,z,load,{limit:1});
+   const area={...s,id:'osm-way-999',osm_type:'way'};
+   const ambiguous=await AtlasTopology.loadRoute(m,area,z,load);
+   return {called,bounded:bounded.status,first:result.points,reversed:reversed.points,mode:result.attachments?.[0].mode,partial:partial.status,detail:partial.detail,ambiguous:ambiguous.status,required:result.endpointTiles};
+  });
+  assert.equal(ordering.called.length,48);assert.ok(ordering.called.slice(0,2).includes('20_70')&&ordering.called.slice(0,2).includes('29_79'));
+  assert.equal(ordering.bounded,'incomplete');assert.equal(ordering.required,2);
+  assert.deepEqual(ordering.first,[[22.7,76.00005],[22.71,76.00005],[22.71,75.99]]);
+  assert.deepEqual(ordering.reversed,ordering.first);assert.equal(ordering.mode,'shared station node');
+  assert.equal(ordering.partial,'incomplete');assert.equal(ordering.detail,'endpoint-neighborhood-incomplete');assert.equal(ordering.ambiguous,'attachment-ambiguous');
   await p.evaluate(()=>map.setView([22.7,75.855],13));
   await p.waitForFunction(()=>document.querySelector('#mapstatus').textContent.includes('hosted OSM data'));
   // Route cleared: actual UI tap mode must not claim a full v2 section.
@@ -55,6 +81,6 @@ const station=(p,ref)=>({id:p[0],osm_type:'node',lat:p[1],lon:p[2],tags:{railway
   await p.locator('.leaflet-popup-content').filter({hasText:'Mapped railway segment'}).waitFor();
   assert.match(await p.locator('#routeStatus').innerText(),/Individual segment only/);assert.equal(await p.evaluate(()=>routeLayer.getLayers().length),0);
   assert.deepEqual(errors,[]);
-  console.log('PASS actual v2 UI route geometry, segment-only fallback, node/gauge/lifecycle/ambiguity and bounded loading fixtures (synthetic data, not production)');
+  console.log('PASS actual v2 UI route geometry, segment-only fallback, node/gauge/lifecycle/network/ambiguity, endpoint completeness and bounded corridor loading fixtures (synthetic data, not production)');
  }finally{await browser.close();}
 })().catch(e=>{console.error(e);process.exit(1)});

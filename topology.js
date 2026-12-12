@@ -4,7 +4,27 @@ window.AtlasTopology=(()=>{
 const key=w=>String(w.id)+':'+String(w.run);
 const valid=p=>p&&typeof p.nodeId==='string'&&/^[1-9]\d*$/.test(p.nodeId)&&Number.isFinite(p.lat)&&Math.abs(p.lat)<=90&&Number.isFinite(p.lon)&&Math.abs(p.lon)<=180;
 const positive=v=>v&&v!=='no';
-const eligible=t=>['rail','narrow_gauge'].includes(t?.railway)&&!['construction','proposed','construction:railway','proposed:railway','disused:railway','abandoned:railway'].some(k=>positive(t[k]))&&(!t.service||t.service==='crossover');
+ const zones=new Set('nr wr sr scr ecr nwr nfr er cr ner swr ncr ser wcr ecor secr kr ir'.split(' '));
+ const irNames=new Set(['indian railway','indian railways','konkan railway',...['northern','western','southern','eastern','central','north central','north eastern','north western','northeast frontier','south central','south eastern','south western','south east central','west central','east coast','east central'].flatMap(d=>[d+' railway',d+' railways'])]);
+function networkScope(t){
+ t=t||{};
+ const norm=v=>String(v||'').trim().toLowerCase().replace(/\s+/g,' '),labels=new Set();
+ for(const val of [norm(t.network),norm(t.operator)]){
+  if((/\b(?:pakistan|bangladesh|nepal|sri lanka)\b/.test(val)&&/rail|ministry/.test(val))||val.includes('বাংলাদেশ রেল'))labels.add('cross_border_network');
+  else if(val.includes('suburban'))labels.add('suburban');
+  else if(val.includes('metro')||['gmrc','mahametro','pmrda'].includes(val))labels.add('metro');
+  else if(zones.has(val)||irNames.has(val))labels.add('ir');
+  else if(['rapidx','namo bharat','national capital region transport corporation','dfccil','bhakra railways','bhakra beas management board (bbmb)'].includes(val))labels.add('other');
+ }
+ const mode=norm(t.station);
+ if(['subway','metro'].includes(mode))labels.add('metro');
+ else if(['light_rail','monorail'].includes(mode))labels.add('other');
+ const scopes=[...labels],conflict=scopes.length>1&&!(labels.size===2&&labels.has('ir')&&labels.has('suburban'));
+ const scope=conflict?'unknown':labels.has('suburban')?'suburban':scopes[0]||'unknown';
+ const blocked=conflict||['metro','other','cross_border_network'].includes(scope);
+ return {scope,conflict,blocked};
+}
+const eligible=t=>!networkScope(t).blocked&&['rail','narrow_gauge'].includes(t?.railway)&&!['construction','proposed','construction:railway','proposed:railway','disused:railway','abandoned:railway'].some(k=>positive(t[k]))&&(!t.service||t.service==='crossover');
 const gauges=v=>typeof v==='string'&&/^[1-9]\d*(?:\s*;\s*[1-9]\d*)*$/.test(v.trim())?[...new Set(v.trim().split(/\s*;\s*/))]:[];
 const metres=(a,b)=>{const rad=Math.PI/180,d=(b.lat-a.lat)*rad,l=(b.lon-a.lon)*rad,h=Math.sin(d/2)**2+Math.cos(a.lat*rad)*Math.cos(b.lat*rad)*Math.sin(l/2)**2;return 12742000*Math.asin(Math.sqrt(Math.min(1,h)));};
 const tagsKey=t=>JSON.stringify(Object.entries(t||{}).sort(([a],[b])=>a.localeCompare(b)));
@@ -49,6 +69,7 @@ function projection(s,e){
  return {e,t,p,d:metres(s,p),node:t===0?e.u:t===1?e.v:null};
 }
 function attachment(graph,s){
+ if(networkScope(s.tags).blocked)return {status:'attachment-network-blocked'};
  if(!Number.isFinite(s.lat)||!Number.isFinite(s.lon))return {status:'attachment-missing'};
  const id=String(s.id),direct=(s.osm_type==='node'||(!s.osm_type&&/^\d+$/.test(id)))&&graph.adj.has(id);
  const sg=gauges(s.tags?.gauge);
@@ -98,14 +119,35 @@ function route(rows,a,b){
  const points=[],ways=[];let unknown=false,k=final.k;
  while(k){const s=states.get(k),p=nodes.get(s.n);points.push([p.lat,p.lon]);const step=prev.get(k);if(!step)break;if(!step.e.connector){ways.push(step.e.w);if(!step.e.gs.length)unknown=true;}k=step.prior;}
  points.reverse();ways.reverse();
- return {status:'ok',points:points.filter((p,i)=>!i||p[0]!==points[i-1][0]||p[1]!==points[i-1][1]),km:final.d/1000,ways,gauge:final.g,unknownGauge:unknown,attachments:[ac,bc].map(c=>({mode:c.mode,metres:c.d}))};
+ return {status:'ok',points:points.filter((p,i)=>!i||p[0]!==points[i-1][0]||p[1]!==points[i-1][1]),km:final.d/1000,ways,gauge:final.g,unknownGauge:unknown,unknownNetwork:ways.some(w=>networkScope(w.tags).scope==='unknown')||[a,b].some(s=>networkScope(s.tags).scope==='unknown'),attachments:[ac,bc].map(c=>({mode:c.mode,metres:c.d}))};
+}
+// A tile stores every complete run whose bounding box intersects it. Every
+// available tile intersecting the 500 m attachment envelope must be loaded
+// before evaluating either station, even if an earlier batch contains a path.
+function tilePlan(cells,a,b){
+ const scale=Math.max(.01,Math.cos((a.lat+b.lat)*Math.PI/360));
+ const vx=(b.lon-a.lon)*scale,vy=b.lat-a.lat,den=vx*vx+vy*vy;
+ const bounds=s=>{
+  // Slightly over 500 m; use the poleward latitude for a conservative longitude span.
+  const dy=.0046,dx=dy/Math.max(.000001,Math.cos(Math.min(89.9999,Math.abs(s.lat)+dy)*Math.PI/180));
+  return {y0:Math.floor(s.lat-dy),y1:Math.floor(s.lat+dy),x0:Math.floor(s.lon-dx),x1:Math.floor(s.lon+dx)};
+ };
+ const boxes=[bounds(a),bounds(b)];
+ const scored=[...new Set(cells)].map(k=>{
+  const [y,x]=k.split('_').map(Number);
+  const required=boxes.some(q=>y>=q.y0&&y<=q.y1&&x>=q.x0&&x<=q.x1);
+  const px=(x+.5-a.lon)*scale,py=y+.5-a.lat,t=den?Math.max(0,Math.min(1,(px*vx+py*vy)/den)):0;
+  // Corridor before off-corridor expansion, ties progress from both ends.
+  return {k,required,corridor:Math.hypot(px-t*vx,py-t*vy),endpoint:Math.min(Math.hypot(px,py),Math.hypot(px-vx,py-vy))};
+ });
+ scored.sort((a,b)=>Number(b.required)-Number(a.required)||a.corridor-b.corridor||a.endpoint-b.endpoint||a.k.localeCompare(b.k));
+ return {ordered:scored.map(t=>t.k),required:scored.filter(t=>t.required).length};
 }
 async function loadRoute(manifest,a,b,fetchTile,{limit=48,active=()=>true}={}){
- const lo=Math.floor(Math.min(a.lat,b.lat)-.35),hi=Math.floor(Math.max(a.lat,b.lat)+.35),left=Math.floor(Math.min(a.lon,b.lon)-.35),right=Math.floor(Math.max(a.lon,b.lon)+.35);
- const rank=k=>{const [y,x]=k.split('_').map(Number);return Math.max(lo-y,y-hi,left-x,x-right,0);};
- const ordered=[...new Set(manifest.cells)].sort((a,b)=>rank(a)-rank(b)||a.localeCompare(b));
+ const {ordered,required}=tilePlan(manifest.cells,a,b);
  const rows=[];let loaded=0,result={status:'no-path'};
- // Load at most eight tiles at a time; stop after first connected bounded path.
+ // Load at most eight tiles at a time; stop after first connected bounded path
+ // only after both endpoint attachment neighborhoods are complete.
  while(loaded<ordered.length&&loaded<limit){
   if(!active())return {status:'cancelled'};
   const batch=ordered.slice(loaded,Math.min(loaded+8,limit));
@@ -113,10 +155,11 @@ async function loadRoute(manifest,a,b,fetchTile,{limit=48,active=()=>true}={}){
   if(!active())return {status:'cancelled'};
   for(const chunk of chunks){if(!Array.isArray(chunk))throw Error('Invalid topology tile');rows.push(...chunk);}
   loaded+=batch.length;
+  if(loaded<required)continue;
   result=route(rows,a,b);
-  if(result.status==='ok')return {...result,loaded,total:ordered.length,bounded:loaded<ordered.length};
+  if(result.status==='ok')return {...result,loaded,total:ordered.length,bounded:loaded<ordered.length,endpointTiles:required};
  }
- return {...result,status:loaded<ordered.length?'incomplete':result.status,detail:result.status,loaded,total:ordered.length,bounded:loaded<ordered.length};
+ return {...result,status:loaded<ordered.length?'incomplete':result.status,detail:loaded<required?'endpoint-neighborhood-incomplete':result.status,loaded,total:ordered.length,bounded:loaded<ordered.length,endpointTiles:required};
 }
-return {key,unique,build,route,loadRoute};
+return {key,unique,build,route,loadRoute,tilePlan,networkScope};
 })();
