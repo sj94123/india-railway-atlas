@@ -8,6 +8,7 @@ on:
       - 'tests/**'
       - 'scripts/station_identity.py'
       - 'scripts/extract.py'
+      - 'scripts/filter_railway.py'
       - 'tools/topology_snapshot.py'
       - 'data/**'
       - '.github/workflows/browser.yml'
@@ -27,7 +28,10 @@ jobs:
         run: node tests/topology_contract.cjs
       - name: Actual isolated extractor v2 synthetic PBF
         run: |
+          sudo apt-get update -q
+          sudo apt-get install -y osmium-tool
           python -m pip install osmium==4.4.0
+          python tests/test_filter_railway.py -v
           python tests/test_extract_topology.py -v
       - run: npm install --no-save playwright@1.56.1
       - run: npx playwright install --with-deps chromium
