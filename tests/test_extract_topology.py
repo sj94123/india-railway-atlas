@@ -145,7 +145,7 @@ class ExtractTopology(unittest.TestCase):
             self.assertEqual(load("way-audit.json")["10"],{"vertices":5,"invalid":[2],"runs":[[0,2],[3,2]]})
             self.assertEqual(len(manifest["inputEvidence"]["filteredInputSha256"]),64)
             # Exercise explicit baseline without pretending it is real railway data.
-            baseline=base/"legacy"
+            baseline=base/"pinned-legacy-baseline"
             baseline.mkdir()
             (baseline/"manifest.json").write_text(json.dumps({"stations":2}))
             (baseline/"stations.json").write_text(json.dumps([{"id":1,"tags":{"ref":"ZZX"}},{"id":99,"tags":{"ref":"OLD"}}]))
