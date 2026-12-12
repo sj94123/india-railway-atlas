@@ -165,7 +165,7 @@ def stage(source, checksum, name, output, revision, *, fixture=False):
     binding = {"schemaVersion": 1, "status": "fixture-not-promotable" if fixture else "staged-not-accepted", "candidateCommit": revision,
                "baselineCommit": PINNED_BASELINE, "baselineSha256": base,
                "source": {"filename": name, "url": url, "checksumUrl": checksum_url,
-                          "providerMd5": expected_md5, providerMd5Verified": not fixture,
+                          "providerMd5": expected_md5, "providerMd5Verified": not fixture,
                           **({"localFixtureChecksumVerified": True} if fixture else {}),
                           "sha256": source_sha, "bytes": source.stat().st_size},
                "files": hashes}
