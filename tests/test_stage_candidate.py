@@ -47,14 +47,14 @@ class Candidate(unittest.TestCase):
             def replace(path,obj):
                 path.unlink(); write(path,obj)
             replace(snap/"manifest.json",m)
-            replace(root/"filter-evidence.json",{"fixture":False,"upstream":{"url":url,"sha256":sha,"bytes":22},
+            replace(root/"filter-evidence.json",{"fixture":False,"upstream":{"url":url,"sha256":sha,"bytes":22,"replicationTimestamp":"2026-12-10T00:00:00Z"},
                     "filtered":{"sha256":filt,"bytes":11}})
             replace(root/"source-validation.json",{"externalSourceWays":{},"stations":1})
             replace(root/"coverage.json",{"baselineCommit":base_rev,"baselineSha256":{k:v for k,v in base.items()
                    if k in ("manifest.json","20_75.json")}})
             binding={"schemaVersion":1,"status":"staged-not-accepted","candidateCommit":rev,"baselineCommit":base_rev,
-                     "baselineSha256":base,"source":{"filename":name,"url":url,"checksumUrl":checksum_url,
-                     "providerMd5":"d"*32,"providerMd5Verified":True,"sha256":sha,"bytes":22},"files":inventory(root)}
+                     "baselineSha256":base,"builtAt":"2026-12-12T00:00:00Z","source":{"filename":name,"url":url,"checksumUrl":checksum_url,
+                     "providerMd5":"d"*32,"providerMd5Verified":True,"sha256":sha,"bytes":22,"replicationTimestamp":"2026-12-10T00:00:00Z"},"files":inventory(root)}
             path=root/"candidate-binding.json";write(path,binding)
             reviewed=digest(path)
             verify=lambda:verify_bundle(root,reviewed,revision=rev,baseline_revision=base_rev)
@@ -122,6 +122,8 @@ class StagingIntegration(unittest.TestCase):
             validation = json.loads((bundle/"source-validation.json").read_text())
             coverage = json.loads((bundle/"coverage.json").read_text())
             self.assertEqual(binding["status"],"fixture-not-promotable")
+            self.assertEqual(binding["source"]["replicationTimestamp"],"2020-01-02T03:04:05Z")
+            self.assertNotEqual(binding["builtAt"],binding["source"]["replicationTimestamp"])
             self.assertTrue(manifest["fixture"])
             self.assertTrue(filter_evidence["fixture"])
             self.assertIsNone(filter_evidence["upstream"]["url"])

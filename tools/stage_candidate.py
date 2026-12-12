@@ -25,6 +25,18 @@ def source_urls(name):
     return PROVIDER + name, PROVIDER + name + ".md5"
 
 
+def source_timestamp(name, timestamp, built_at):
+    """Dated provider extracts may trail UTC by a day; never substitute build time."""
+    source_urls(name)
+    date = datetime.datetime.strptime(name[6:12], "%y%m%d").replace(tzinfo=datetime.timezone.utc)
+    header, built = (datetime.datetime.fromisoformat(x.replace("Z", "+00:00"))
+                     for x in (timestamp, built_at))
+    require(header.tzinfo is not None and built.tzinfo is not None, "timezone-aware source/build timestamps required")
+    require(date - datetime.timedelta(days=1) <= header < date + datetime.timedelta(days=2)
+            and header <= built, "implausible source timestamp for dated extract")
+    return timestamp
+
+
 def provider_checksum(checksum, name):
     source_urls(name)
     # GNU md5sum format, exactly one record; reject a checksum for another file.
@@ -109,6 +121,9 @@ def verify_bundle(bundle, expected_digest, *, revision, baseline_revision, allow
             and f["filtered"]["sha256"] == manifest["inputEvidence"]["filteredInputSha256"]
             and f["filtered"]["bytes"] == manifest["inputEvidence"]["filteredInputBytes"],
             "source/filter/snapshot binding mismatch")
+    require(f["upstream"]["replicationTimestamp"] == source["replicationTimestamp"],
+            "source timestamp binding mismatch")
+    source_timestamp(source["filename"], source["replicationTimestamp"], binding["builtAt"])
     base = binding["baselineSha256"]
     require(manifest["baseline"]["commit"] == baseline_revision
             and manifest["baseline"]["manifestSha256"] == base["manifest.json"]
@@ -146,6 +161,8 @@ def stage(source, checksum, name, output, revision, *, fixture=False):
     filtered = output / "rail.osm.pbf"
     evidence = filter_candidate(source, filtered, bundle / "filter-evidence.json",
                                 source_sha, source_url=url, fixture=fixture)
+    built_at = datetime.datetime.now(datetime.timezone.utc).isoformat()
+    timestamp = source_timestamp(name, evidence["upstream"]["replicationTimestamp"], built_at)
     require(md5(source) == expected_md5 and digest(source) == source_sha, "upstream bytes changed")
     snapshot = bundle / "snapshot"
     subprocess.run([sys.executable, str(ROOT / "scripts/extract.py"), str(filtered), "--topology-v2",
@@ -163,11 +180,11 @@ def stage(source, checksum, name, output, revision, *, fixture=False):
     hashes = inventory(bundle)
     require(set(hashes) == expected_files(read(snapshot / "manifest.json"), fixture=fixture), "unexpected candidate files")
     binding = {"schemaVersion": 1, "status": "fixture-not-promotable" if fixture else "staged-not-accepted", "candidateCommit": revision,
-               "baselineCommit": PINNED_BASELINE, "baselineSha256": base,
+               "baselineCommit": PINNED_BASELINE, "baselineSha256": base, "builtAt": built_at,
                "source": {"filename": name, "url": url, "checksumUrl": checksum_url,
                           "providerMd5": expected_md5, "providerMd5Verified": not fixture,
                           **({"localFixtureChecksumVerified": True} if fixture else {}),
-                          "sha256": source_sha, "bytes": source.stat().st_size},
+                          "sha256": source_sha, "bytes": source.stat().st_size, "replicationTimestamp": timestamp},
                "files": hashes}
     write(bundle / "candidate-binding.json", binding)
     binding_sha = digest(bundle / "candidate-binding.json")
