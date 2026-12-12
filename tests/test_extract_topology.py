@@ -12,7 +12,7 @@ import osmium
 
 ROOT=pathlib.Path(__file__).resolve().parents[1]
 sys.path.insert(0,str(ROOT/"tools"))
-from topology_snapshot import validate
+from topology_snapshot import validate, build_overview
 
 class ExtractTopology(unittest.TestCase):
     def test_actual_pbf(self):
@@ -123,6 +123,41 @@ class ExtractTopology(unittest.TestCase):
             mutate("node-conflict",lambda root:change(root,cell,lambda rows:next(w for w in rows if w["id"]==12)["geometry"][0].__setitem__("lat",22.15)),"conflicting coordinates")
             mutate("overview-loss",lambda root:change(root,"overview.json",lambda rows:rows.pop()),"overview differs")
             mutate("manifest-version",lambda root:change(root,"manifest.json",lambda m:m.__setitem__("topologySchemaVersion",1)),"expected v2")
+            def alter_split(root, fn):
+                # Mutate all copies and rebuild overview; do not rely on stale overview.
+                changed={}
+                for tile in manifest["cells"]:
+                    path=root/(tile+".json")
+                    rows=json.loads(path.read_text())
+                    for row in rows:
+                        if row["id"]==10 and row["run"]==3:
+                            fn(row)
+                        changed[row["id"],row["run"]]=row
+                    path.write_text(json.dumps(rows))
+                (root/"overview.json").write_text(json.dumps(build_overview(changed)))
+            mutate("way-tag-conflict",lambda root:alter_split(root,lambda row:row["tags"].__setitem__("gauge","1000")),"source way tags")
+            def adjacent(row):
+                row["run"]=2
+                for p in row["geometry"]:
+                    p["vertexIndex"]-=1
+            mutate("adjacent-split",lambda root:alter_split(root,adjacent),"adjacent split")
+            mutate("per-way-audit",lambda root:change(root,"way-audit.json",lambda rows:rows["10"]["invalid"].clear()),"per-way run audit")
+            self.assertEqual(load("way-audit.json")["10"],{"vertices":5,"invalid":[2],"runs":[[0,2],[3,2]]})
+            self.assertEqual(len(manifest["inputEvidence"]["filteredInputSha256"]),64)
+            # Exercise explicit baseline without pretending it is real railway data.
+            baseline=base/"legacy"
+            baseline.mkdir()
+            (baseline/"manifest.json").write_text(json.dumps({"stations":2}))
+            (baseline/"stations.json").write_text(json.dumps([{"id":1,"tags":{"ref":"ZZX"}},{"id":99,"tags":{"ref":"OLD"}}]))
+            second=base/"baseline-v2"
+            subprocess.run([sys.executable,str(ROOT/"scripts/extract.py"),str(source),
+                "--topology-v2","--fixture","--output",str(second),"--baseline",str(baseline),
+                "--baseline-commit","a"*40],check=True,cwd=ROOT)
+            coverage=json.loads((second/"station-audit.json").read_text())["baselineCoverage"]
+            self.assertEqual(coverage["missingRaw"],["99"])
+            self.assertEqual(coverage["missingFinal"],["99"])
+            self.assertEqual(coverage["addedFinal"],[])
+            self.assertEqual(coverage["baseline"]["commit"],"a"*40)
             # The prototype refuses to overwrite an existing output or use the live data path.
             for target in (out,ROOT/"data"/"fixture"):
                 p=subprocess.run([sys.executable,str(ROOT/"scripts/extract.py"),str(source),

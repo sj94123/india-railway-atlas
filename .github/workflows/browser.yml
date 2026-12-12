@@ -27,7 +27,7 @@ jobs:
         run: node tests/topology_contract.cjs
       - name: Actual isolated extractor v2 synthetic PBF
         run: |
-          python -m pip install osmium
+          python -m pip install osmium==4.4.0
           python tests/test_extract_topology.py -v
       - run: npm install --no-save playwright@1.56.1
       - run: npx playwright install --with-deps chromium

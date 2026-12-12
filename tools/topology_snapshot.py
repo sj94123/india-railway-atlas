@@ -48,6 +48,7 @@ def validate(root, *, allow_prototype=False, allow_fixture=False, check_overview
     memberships = collections.defaultdict(set)
     nodes = {}
     way_indices = collections.defaultdict(set)
+    way_tags = {}
     for cell in cells:
         rows = read(root / (cell + ".json"))
         require(isinstance(rows, list) and bool(rows), f"empty or invalid tile {cell}")
@@ -81,6 +82,45 @@ def validate(root, *, allow_prototype=False, allow_fixture=False, check_overview
                 indices.update(range(run, run + len(g)))
                 records[key] = row
             memberships[key].add(cell)
+    for (wid, run), row in records.items():
+        require(wid not in way_tags or way_tags[wid] == row["tags"],
+                f"inconsistent source way tags {wid}")
+        way_tags[wid] = row["tags"]
+        require(run == 0 or run - 1 not in way_indices[wid],
+                f"adjacent split runs on source way {wid}")
+    # Cross-check all emitted ranges against the extractor's original-index audit.
+    # This detects internal inconsistency, not an input way omitted from both files.
+    way_audit = read(root / "way-audit.json")
+    require(isinstance(way_audit, dict), "invalid per-way audit")
+    observed = collections.defaultdict(list)
+    for (wid, run), row in records.items():
+        observed[str(wid)].append([run, len(row["geometry"])])
+    totals = collections.Counter()
+    for wid, entry in way_audit.items():
+        require(NODE.fullmatch(wid) and isinstance(entry, dict), "invalid audited way")
+        n, invalid = entry.get("vertices"), entry.get("invalid")
+        require(type(n) is int and n >= 0 and isinstance(invalid, list)
+                and all(type(i) is int and 0 <= i < n for i in invalid)
+                and invalid == sorted(set(invalid)), f"invalid omitted indices {wid}")
+        ranges = []
+        for a, b in zip([-1] + invalid, invalid + [n]):
+            if b-a > 2:
+                ranges.append([a+1,b-a-1])
+            elif b-a == 2:
+                totals["singleton_runs"] += 1
+        require(entry.get("runs") == ranges == sorted(observed.pop(wid, [])),
+                f"per-way run audit mismatch {wid}")
+        totals["source_ways"] += 1
+        totals["invalid_vertices"] += len(invalid)
+        totals["affected_ways"] += bool(invalid)
+        totals["ways_without_runs"] += not ranges
+        totals["emitted_runs"] += len(ranges)
+        valid_edges = sum(length-1 for _, length in ranges)
+        totals["dropped_edges"] += max(n-1,0)-valid_edges
+    require(not observed, "missing per-way audit records")
+    for name, value in totals.items():
+        require(manifest["topologyAudit"].get(name,0) == value,
+                f"per-way aggregate mismatch {name}")
     for key, row in records.items():
         g = row["geometry"]
         expected = {f"{y}_{x}"
