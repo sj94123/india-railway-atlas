@@ -10,6 +10,7 @@ on:
       - 'scripts/extract.py'
       - 'scripts/filter_railway.py'
       - 'tools/topology_snapshot.py'
+      - 'tools/railway_coverage.py'
       - 'data/**'
       - '.github/workflows/browser.yml'
   workflow_dispatch:
@@ -33,6 +34,11 @@ jobs:
           python -m pip install osmium==4.4.0
           python tests/test_filter_railway.py -v
           python tests/test_extract_topology.py -v
+      - name: Pinned baseline railway coverage and synthetic comparison
+        run: |
+          python tests/test_railway_coverage.py -v
+          git fetch --no-tags --depth=1 origin 7a6e8504d40702ac2afa7b52cb787f3681dac608
+          python tools/railway_coverage.py --baseline data
       - run: npm install --no-save playwright@1.56.1
       - run: npx playwright install --with-deps chromium
       - name: Test checked-out candidate locally
