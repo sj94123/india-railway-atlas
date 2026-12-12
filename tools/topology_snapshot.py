@@ -90,7 +90,71 @@ SOURCE_STATION_TAGS = (
 )
 
 
-def enumerate_source_stations(path):
+def source_way_check(records, way_audit):
+    """Compare one input way at a time; do not build a second nationwide graph."""
+    seen = set()
+    excluded = collections.Counter()
+    included = collections.Counter()
+    lifecycle_keys = ("construction:railway", "proposed:railway",
+                      "disused:railway", "abandoned:railway")
+
+    def check(w):
+        t = w.tags
+        kind = t.get("railway")
+        flags = [k for k in lifecycle_keys if t.get(k)]
+        category = kind or "lifecycle"
+        if flags:
+            category += "|" + "|".join(flags)
+        if kind in ("station", "halt"):
+            excluded["station-area:" + category] += 1
+            return
+        if kind not in ("rail", "narrow_gauge", "construction", "proposed",
+                        "disused", "abandoned") and not flags:
+            excluded["outside-policy:" + (kind or "untagged")] += 1
+            return
+        service = t.get("service")
+        if service in ("siding", "spur", "yard"):
+            excluded["service:" + service + ":" + category] += 1
+            return
+        key = str(w.id)
+        require(key not in seen, f"duplicate included source way {key}")
+        seen.add(key)
+        require(key in way_audit, f"independent source way missing from audit {key}")
+        included[category] += 1
+        projected = {k: t[k] for k in SOURCE_STATION_TAGS if k in t}
+        missing, ranges, run = [], [], []
+
+        def flush():
+            if len(run) >= 2:
+                start = run[0]["vertexIndex"]
+                ranges.append([start, len(run)])
+                expected = {"id": w.id, "run": start, "type": "way",
+                            "tags": projected, "geometry": run}
+                require(records.get((w.id, start)) == expected,
+                        f"independent source way fields mismatch {key}:{start}")
+            run.clear()
+
+        for i, n in enumerate(w.nodes):
+            if not n.location.valid() or n.ref <= 0 or not (
+                    number(n.location.lat, 90) and number(n.location.lon, 180)):
+                missing.append(i)
+                flush()
+                continue
+            run.append({"lat": round(n.location.lat, 6), "lon": round(n.location.lon, 6),
+                        "nodeId": str(n.ref), "vertexIndex": i})
+        flush()
+        require(way_audit[key] == {"vertices": len(w.nodes), "invalid": missing, "runs": ranges},
+                f"independent source way run audit mismatch {key}")
+
+    def finish():
+        require(seen == set(way_audit), "independent source way enumeration mismatch")
+        return {"includedWays": len(seen), "includedCategories": dict(sorted(included.items())),
+                "excludedCategories": dict(sorted(excluded.items()))}
+
+    return check, finish
+
+
+def enumerate_source_stations(path, check_way=None):
     """Re-read source primitives and assembled areas, not the candidate audit.
 
     Area coordinates reproduce the documented vertex-mean display convention;
@@ -124,6 +188,8 @@ def enumerate_source_stations(path):
 
         def way(self, w):
             self.record(w, "way")
+            if check_way is not None:
+                check_way(w)
 
         def relation(self, r):
             self.record(r, "relation")
@@ -159,7 +225,8 @@ def enumerate_source_stations(path):
     return candidates, emitted, rejected
 
 
-def check_station_evidence(manifest, audit, stations, *, filtered_input, baseline, baseline_commit):
+def check_station_evidence(manifest, audit, stations, *, filtered_input, baseline, baseline_commit,
+                           check_way=None):
     fixture = manifest["fixture"]
     evidence = manifest.get("inputEvidence")
     require(isinstance(evidence, dict)
@@ -193,7 +260,7 @@ def check_station_evidence(manifest, audit, stations, *, filtered_input, baselin
                 (("invalid-node-location",) if kind == "node" else
                  ("invalid-area-location","no-emitted-area")), "invalid station rejection reason")
     if filtered_input is not None:
-        source_candidates, source_raw, source_rejected = enumerate_source_stations(filtered_input)
+        source_candidates, source_raw, source_rejected = enumerate_source_stations(filtered_input, check_way=check_way)
         require(candidates == source_candidates,
                 "independent source station enumeration mismatch")
         require(rejected == source_rejected, "independent source station rejection mismatch")
@@ -363,16 +430,21 @@ def validate(root, *, allow_prototype=False, allow_fixture=False, check_overview
     require(len({str(s["id"]) for s in stations}) == len(stations), "duplicate station identity")
     require(all(number(s.get("lat"), 90) and number(s.get("lon"), 180) for s in stations),
             "invalid station coordinates")
+    check_way, finish_ways = source_way_check(records, way_audit)
     check_station_evidence(manifest, station_audit, stations, filtered_input=filtered_input,
-                           baseline=baseline, baseline_commit=baseline_commit)
+                           baseline=baseline, baseline_commit=baseline_commit, check_way=check_way)
+    external_way_metrics = finish_ways() if filtered_input is not None else None
     overview = build_overview(records)
     if check_overview:
         require(read(root / "overview.json") == overview, "overview differs from validated runs")
-    return overview, {"sourceWaysWithRuns": len(way_indices), "runs": len(records),
+    metrics = {"sourceWaysWithRuns": len(way_indices), "runs": len(records),
                       "edges": sum(len(w["geometry"]) - 1 for w in records.values()),
                       "nodes": len(nodes), "stations": len(stations), "cells": len(cells),
                       "unresolvedStationAreas": sorted(k for k, reason in
                           station_audit["rejectedStationIds"].items() if reason == "no-emitted-area")}
+    if external_way_metrics is not None:
+        metrics["externalSourceWays"] = external_way_metrics
+    return overview, metrics
 
 
 def build_overview(records):

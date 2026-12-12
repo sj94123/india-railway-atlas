@@ -93,7 +93,12 @@ class ExtractTopology(unittest.TestCase):
             subprocess.run([sys.executable,str(ROOT/"tools/topology_snapshot.py"),str(out),
                 "--allow-prototype","--allow-fixture","--write-overview"],check=True,cwd=ROOT)
             overview,metrics=validate(out,allow_prototype=True,allow_fixture=True)
-            self.assertEqual(validate(out,allow_prototype=True,allow_fixture=True,filtered_input=source)[1],metrics)
+            external=validate(out,allow_prototype=True,allow_fixture=True,filtered_input=source)[1]
+            source_ways=external.pop("externalSourceWays")
+            self.assertEqual(external,metrics)
+            self.assertEqual(source_ways["includedWays"],5)
+            self.assertEqual(source_ways["excludedCategories"],{"service:siding:rail":1})
+            self.assertEqual(source_ways["includedCategories"],{"rail":4,"rail|disused:railway":1})
             self.assertEqual(metrics["runs"],5)
             self.assertEqual(metrics["sourceWaysWithRuns"],4)
             self.assertEqual(metrics["edges"],5)
@@ -138,6 +143,52 @@ class ExtractTopology(unittest.TestCase):
                         changed[row["id"],row["run"]]=row
                     path.write_text(json.dumps(rows))
                 (root/"overview.json").write_text(json.dumps(build_overview(changed)))
+            def external_attack(name, edit, message):
+                root=base/name
+                shutil.copytree(out,root)
+                m=json.loads((root/"manifest.json").read_text())
+                a=json.loads((root/"way-audit.json").read_text())
+                changed={}
+                for tile in m["cells"]:
+                    path=root/(tile+".json")
+                    rows=json.loads(path.read_text())
+                    rows=[row for row in rows if edit(row)]
+                    self.assertTrue(rows)
+                    path.write_text(json.dumps(rows))
+                    for row in rows:
+                        changed[row["id"],row["run"]]=row
+                if name=="omitted-way":
+                    del a["11"]
+                    m["ways"]["rail"]-=1
+                    for field in ("source_ways","emitted_runs"):
+                        m["topologyAudit"][field]-=1
+                elif name=="omitted-zero-run":
+                    del a["15"]
+                    for field, n in {"source_ways":1,"invalid_vertices":1,
+                        "affected_ways":1,"ways_without_runs":1,"dropped_edges":2,
+                        "singleton_runs":2}.items():
+                        m["topologyAudit"][field]-=n
+                (root/"manifest.json").write_text(json.dumps(m))
+                (root/"way-audit.json").write_text(json.dumps(a))
+                (root/"overview.json").write_text(json.dumps(build_overview(changed)))
+                validate(root,allow_prototype=True,allow_fixture=True)
+                with self.assertRaisesRegex(ValueError,message):
+                    validate(root,allow_prototype=True,allow_fixture=True,filtered_input=source)
+
+            external_attack("omitted-way",lambda row:row["id"]!=11,
+                            "independent source way missing")
+            external_attack("omitted-zero-run",lambda row:True,
+                            "independent source way missing")
+            def substitute_node(row):
+                if row["id"]==11:
+                    row["geometry"][0]["nodeId"]="555"
+                return True
+            def substitute_tag(row):
+                if row["id"]==11:
+                    row["tags"]["gauge"]="1676"
+                return True
+            external_attack("substituted-node",substitute_node,"independent source way fields")
+            external_attack("substituted-tag",substitute_tag,"independent source way fields")
             mutate("way-tag-conflict",lambda root:alter_split(root,lambda row:row["tags"].__setitem__("gauge","1000")),"source way tags")
             def adjacent(row):
                 row["run"]=2
@@ -238,6 +289,8 @@ class ExtractTopology(unittest.TestCase):
                     writer.add_node(osmium.osm.mutable.Node(id=nid,location=(lon,lat),tags=tags))
                 for wid, nodes, tags in [
                     (10,[1,2],{"railway":"rail"}),
+                    (11,[2,3],{"proposed:railway":"rail"}),
+                    (12,[3,4],{"railway":"construction","service":"spur"}),
                     (20,[1,2,3,4,1],{"railway":"station","area":"yes","ref":"AREA"}),
                     (21,[5,6,7,8,5],{}),
                     (22,[2,3],{"railway":"halt","ref":"UNRESOLVED"})
@@ -256,6 +309,11 @@ class ExtractTopology(unittest.TestCase):
                 {"1":"node","osm-way-20":"way","osm-way-22":"way","osm-relation-30":"relation"})
             self.assertEqual(audit["rejectedStationIds"],{"osm-way-22":"no-emitted-area"})
             self.assertEqual(metrics["unresolvedStationAreas"],["osm-way-22"])
+            self.assertEqual(metrics["externalSourceWays"]["includedCategories"],
+                             {"rail":1,"lifecycle|proposed:railway":1})
+            self.assertEqual(metrics["externalSourceWays"]["excludedCategories"],
+                             {"service:spur:construction":1,"station-area:station":1,
+                              "station-area:halt":1,"outside-policy:untagged":1})
             self.assertEqual({str(s["id"]) for s in audit["rawRecords"]},
                              {"1","osm-way-20","osm-relation-30"})
 
