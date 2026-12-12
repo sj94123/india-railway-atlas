@@ -84,7 +84,7 @@ function attachment(graph,s){
  const best=near[0],close=near.filter(c=>c.d<=best.d+25);
  // Collapse only exact shared-node projections, not nearby parallel alignments.
  const candidates=new Map(close.map(c=>[c.node?'node:'+c.node:'edge:'+c.e.id,c]));
- if(candidates.size!==1)return {status:'attachment-ambiguous'};
+ if(candidates.size!==1)return {status:'attachment-ambiguous',candidates:[...candidates.values()],sg};
  return {...best,status:'ok',sg,mode:'provisional projected station'};
 }
 function route(rows,a,b){
@@ -161,5 +161,94 @@ async function loadRoute(manifest,a,b,fetchTile,{limit=48,active=()=>true}={}){
  }
  return {...result,status:loaded<ordered.length?'incomplete':result.status,detail:loaded<required?'endpoint-neighborhood-incomplete':result.status,loaded,total:ordered.length,bounded:loaded<ordered.length,endpointTiles:required};
 }
-return {key,unique,build,route,loadRoute,tilePlan,networkScope};
+
+/* A section must contain exactly the clicked run edge. Search both sides with
+ * that edge removed and one fixed gauge, then reject intersecting approaches. */
+function section(rows,stations,clicked,point){
+ const graph=build(rows),taps=graph.segments.filter(e=>key(e.w)===key(clicked)).map(e=>projection(point,e)).sort((a,b)=>a.d-b.d);
+ if(!taps.length||taps[0].d>100)return {status:'clicked-edge-unavailable'};
+ const tap=taps[0],edge=tap.e,budget=35000;
+ if(taps[1]&&taps[1].d<=tap.d+1)return {status:'clicked-edge-ambiguous'};
+ if(tap.t*edge.d>budget||(1-tap.t)*edge.d>budget)return {status:'section-bound'};
+ const terms=new Map(),known=new Set(edge.gs);
+ const add=(n,t)=>{if(!terms.has(n))terms.set(n,[]);terms.get(n).push(t);};
+ function terminal(s,c,ambiguous,sg){
+  if(c.node){add(c.node,{s,c,ambiguous,sg,d:0});return true;}
+  if(!c.e)return true;
+  if(c.e.id===edge.id)return false;
+  add(c.e.u,{s,c,ambiguous,sg,d:c.t*c.e.d,e:c.e});
+  add(c.e.v,{s,c,ambiguous,sg,d:(1-c.t)*c.e.d,e:c.e});return true;
+ }
+ for(const s of stations){
+  if(!Number.isFinite(s.lat)||!Number.isFinite(s.lon)||networkScope(s.tags).blocked||metres(s,tap.p)>budget+500)continue;
+  const c=attachment(graph,s);
+  for(const g of c.sg||gauges(s.tags?.gauge))known.add(g);
+  if(c.status==='ok'){if(!terminal(s,c,false,c.sg))return {status:'station-inside-clicked-edge'};}
+  else if(c.status==='attachment-ambiguous'){
+   for(const candidate of c.candidates)if(!terminal(s,candidate,true,c.sg))return {status:'attachment-ambiguous'};
+  }else if(c.status==='attachment-conflict'){
+   const n=String(s.id);if(graph.adj.has(n))add(n,{s,c:{node:n,p:graph.nodes.get(n)},ambiguous:true,sg:[],d:0});
+  }
+ }
+ for(const e of graph.segments)for(const g of e.gs)known.add(g);
+ const permits=(gs,g)=>!gs.length||(g!==null&&gs.includes(g));
+ function side(start,other,g,remaining){
+  const heap=[],dist=new Map(),prev=new Map();let nearest=null,tied=false;
+  const push=x=>{let i=heap.length;heap.push(x);while(i){const j=(i-1)>>1;if(heap[j].d<=x.d)break;heap[i]=heap[j];i=j;}heap[i]=x;};
+  const pop=()=>{const top=heap[0],x=heap.pop();if(heap.length){let i=0;while(i*2+1<heap.length){let j=i*2+1;if(j+1<heap.length&&heap[j+1].d<heap[j].d)j++;if(heap[j].d>=x.d)break;heap[i]=heap[j];i=j;}heap[i]=x;}return top;};
+  dist.set(start,0);push({n:start,d:0});
+  while(heap.length){
+   const {n,d}=pop();if(d!==dist.get(n))continue;
+   if(d>remaining||nearest&&d>nearest.d+1)break;
+   for(const t of terms.get(n)||[]){
+    if(!permits(t.sg,g)||t.e&&(!permits(t.e.gs,g)||t.e.u===other||t.e.v===other))continue;
+    const total=d+t.d;if(total>remaining)continue;
+    if(!nearest||total<nearest.d-1){nearest={...t,n,d:total};tied=false;}
+    else if(Math.abs(total-nearest.d)<=1&&(String(t.s.id)!==String(nearest.s.id)||t.ambiguous||nearest.ambiguous))tied=true;
+   }
+   for(const e of graph.adj.get(n)||[]){
+    if(e.id===edge.id||e.to===other||!permits(e.gs,g))continue;
+    const nd=d+e.d;if(nd>remaining||nd>=(dist.get(e.to)??Infinity))continue;
+    dist.set(e.to,nd);prev.set(e.to,{n,e});push({n:e.to,d:nd});
+   }
+  }
+  if(!nearest)return {status:'dead-end'};
+  if(tied||nearest.ambiguous)return {status:'attachment-ambiguous'};
+  const ns=[nearest.n],es=[];let n=nearest.n;
+  while(n!==start){const p=prev.get(n);if(!p)return {status:'dead-end'};es.push(p.e);n=p.n;ns.push(n);}
+  ns.reverse();es.reverse();
+  const points=ns.map(n=>graph.nodes.get(n));
+  if(nearest.e){es.push(nearest.e);points.push(nearest.c.p);}
+  return {status:'ok',s:nearest.s,ns,es,points,d:nearest.d,mode:nearest.c.mode||'provisional projected station'};
+ }
+ const choices=edge.gs.length?edge.gs:known.size?[...known]:[null],results=[];let failure='dead-end';
+ for(const g of choices){
+  const left=side(edge.u,edge.v,g,budget-tap.t*edge.d),right=side(edge.v,edge.u,g,budget-(1-tap.t)*edge.d);
+  if(left.status!=='ok'||right.status!=='ok'){if(left.status==='attachment-ambiguous'||right.status==='attachment-ambiguous')failure='attachment-ambiguous';continue;}
+  const ns=new Set(left.ns),es=new Set(left.es.map(e=>e.id));
+  if(String(left.s.id)===String(right.s.id)||right.ns.some(n=>ns.has(n))||right.es.some(e=>es.has(e.id))){failure='overlapping-approaches';continue;}
+  const used=[...left.es,edge,...right.es],points=[...left.points.slice().reverse(),...right.points].map(p=>[p.lat,p.lon]);
+  results.push({status:'ok',a:left.s,b:right.s,points,km:(left.d+edge.d+right.d)/1000,edgeId:edge.id,gauge:g,unknownGauge:used.some(e=>!e.gs.length),unknownNetwork:used.some(e=>networkScope(e.w.tags).scope==='unknown')||[left.s,right.s].some(s=>networkScope(s.tags).scope==='unknown'),attachments:[left.mode,right.mode],signature:JSON.stringify([String(left.s.id),String(right.s.id),points,used.map(e=>e.id)])});
+ }
+ if(!results.length)return {status:failure};
+ results.sort((a,b)=>a.km-b.km);
+ if(results.some(r=>Math.abs(r.km-results[0].km)<=.001&&r.signature!==results[0].signature))return {status:'section-ambiguous'};
+ const {signature,...result}=results[0];return result;
+}
+async function loadSection(manifest,stations,clicked,point,fetchTile,{active=()=>true,limit=48}={}){
+ // Full-run indexing supplies every edge in the 35 km envelope, plus 500 m
+ // station attachment and 100 m click tolerance. Load all cells before search.
+ const dy=.325,dx=dy/Math.max(.000001,Math.cos(Math.min(89.9999,Math.abs(point.lat)+dy)*Math.PI/180));
+ const cells=[...new Set(manifest.cells)].filter(k=>{const [y,x]=k.split('_').map(Number);return y>=Math.floor(point.lat-dy)&&y<=Math.floor(point.lat+dy)&&x>=Math.floor(point.lon-dx)&&x<=Math.floor(point.lon+dx);});
+ if(cells.length>limit||!cells.length)return {status:'incomplete'};
+ const rows=[];
+ for(let i=0;i<cells.length;i+=8){
+  if(!active())return {status:'cancelled'};
+  const chunks=await Promise.all(cells.slice(i,i+8).map(fetchTile));
+  if(!active())return {status:'cancelled'};
+  for(const chunk of chunks){if(!Array.isArray(chunk))throw Error('Invalid topology tile');rows.push(...chunk);}
+ }
+ return {...section(rows,stations,clicked,point),loaded:cells.length};
+}
+return {key,unique,build,route,loadRoute,tilePlan,networkScope,section,loadSection};
 })();

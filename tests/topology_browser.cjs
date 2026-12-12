@@ -8,7 +8,7 @@ const station=(p,ref)=>({id:p[0],osm_type:'node',lat:p[1],lon:p[2],tags:{railway
  const browser=await chromium.launch({headless:true});
  const p=await browser.newPage({viewport:{width:1280,height:900}});
  const errors=[];p.on('pageerror',e=>errors.push(e.message));
- const stations=[station(a,'AAA'),station(d,'DDD')];
+ const stations=[station(a,'G'),station(d,'JBP')];
  const main=[way(10,[a,b]),way(11,[b,c],{service:'crossover'}),way(12,[c,d])];
  let rows=main;
  try{
@@ -20,7 +20,7 @@ const station=(p,ref)=>({id:p[0],osm_type:'node',lat:p[1],lon:p[2],tags:{railway
   await p.goto(process.env.ATLAS_URL,{waitUntil:'domcontentloaded'});
   await p.waitForFunction(()=>document.querySelector('#mapstatus').textContent.includes('All India'));
   assert.match(await p.locator('#freshness').innerText(),/SYNTHETIC FIXTURE/);
-  await p.locator('#routeFrom').fill('AAA');await p.locator('#routeTo').fill('DDD');await p.locator('#routeForm button.primary').click();
+  await p.locator('#routeFrom').fill('G');await p.locator('#routeTo').fill('JBP');await p.locator('#routeForm button.primary').click();
   await p.waitForFunction(()=>document.querySelector('#routeStatus').textContent.includes('km mapped path'));
   const path=await p.evaluate(()=>routeLayer.getLayers()[0].getLatLngs().map(q=>[q.lat,q.lng]));
   assert.deepEqual(path,[a,b,c,d].map(q=>q.slice(1)));
@@ -74,13 +74,38 @@ const station=(p,ref)=>({id:p[0],osm_type:'node',lat:p[1],lon:p[2],tags:{railway
   assert.equal(ordering.partial,'incomplete');assert.equal(ordering.detail,'endpoint-neighborhood-incomplete');assert.equal(ordering.ambiguous,'attachment-ambiguous');
   await p.evaluate(()=>map.setView([22.7,75.855],13));
   await p.waitForFunction(()=>document.querySelector('#mapstatus').textContent.includes('hosted OSM data'));
-  // Route cleared: actual UI tap mode must not claim a full v2 section.
+  // Actual clicked-edge section and existing operational project reference.
   await p.locator('#tapMode').selectOption('section');
   const tap=await p.evaluate(()=>{const q=map.latLngToContainerPoint([22.7,75.855]),rect=map.getContainer().getBoundingClientRect();return {x:q.x+rect.left,y:q.y+rect.top}});
   await p.mouse.click(tap.x,tap.y);
+  
+  await p.locator('.leaflet-popup-content').filter({hasText:'Clicked-edge mapped station section'}).waitFor();
+  assert.match(await p.locator('#routeStatus').innerText(),/km mapped section/);
+  assert.deepEqual(await p.evaluate(()=>routeLayer.getLayers()[0].getLatLngs().map(q=>[q.lat,q.lng])),path);
+  await p.locator('#tapMode').selectOption('segment');
+  await p.mouse.click(tap.x,tap.y);
   await p.locator('.leaflet-popup-content').filter({hasText:'Mapped railway segment'}).waitFor();
-  assert.match(await p.locator('#routeStatus').innerText(),/Individual segment only/);assert.equal(await p.evaluate(()=>routeLayer.getLayers().length),0);
+  assert.equal(await p.evaluate(()=>routeLayer.getLayers().length),0);
+  const sectionCases=await p.evaluate(({main,a,b,c,d,stations})=>{
+   const point={lat:22.7,lon:75.855};
+   const make=(id,pts,tags={},run=0)=>({id,run,tags:{railway:'rail',gauge:'1676',...tags},geometry:pts.map((q,i)=>({nodeId:String(q[0]),lat:q[1],lon:q[2],vertexIndex:run+i}))});
+   const s=(ways,ss=stations,clicked=main[0])=>AtlasTopology.section(ways,ss,clicked,point);
+   const bypass=make(91,[a,d]),otherRun=make(10,[[901,22.7,75.85],[902,22.7,75.86]],{},3);
+   const ambiguous={id:'osm-way-9',osm_type:'way',lat:a[1],lon:a[2],tags:{railway:'station'}};
+   return {bypass:s([...main,bypass,make(92,[b,a])]),run:s([...main,otherRun]),gauge:s([...main.slice(0,2),make(12,[c,d],{gauge:'1000'})]).status,dead:s(main.slice(0,1)).status,ambiguous:s([...main,otherRun],[ambiguous,stations[1]]).status,missing:s(main,stations,otherRun).status};
+  },{main,a,b,c,d,stations});
+  assert.deepEqual(sectionCases.bypass.points,path);assert.equal(sectionCases.bypass.edgeId,'10:0:0');
+  assert.deepEqual(sectionCases.run.points,path);assert.equal(sectionCases.run.edgeId,'10:0:0');
+  assert.notEqual(sectionCases.gauge,'ok');assert.notEqual(sectionCases.dead,'ok');assert.notEqual(sectionCases.ambiguous,'ok');assert.equal(sectionCases.missing,'clicked-edge-unavailable');
+  const incomplete=await p.evaluate(async({main,stations})=>AtlasTopology.loadSection({cells:['22_75']},stations,main[0],{lat:22.7,lon:75.855},async()=>main,{limit:0}),{main,stations});
+  assert.equal(incomplete.status,'incomplete');
+  // Actual project list action; G/JBP are deliberately synthetic fixture endpoints.
+  await p.evaluate(()=>document.querySelector('[data-corridor="12"]').click());
+  await p.waitForFunction(()=>document.querySelector('#projectMapStatus').textContent.includes('existing railway reference'));
+  assert.match(await p.locator('#projectMapStatus').innerText(),/construction alignment not verified/);
+  assert.deepEqual(await p.evaluate(()=>projectCorridorLayer.getLayers()[0].getLatLngs().map(q=>[q.lat,q.lng])),path);
+  await p.locator('#atlasclear').click();assert.equal(await p.evaluate(()=>projectCorridorLayer.getLayers().length),0);
   assert.deepEqual(errors,[]);
-  console.log('PASS actual v2 UI route geometry, segment-only fallback, node/gauge/lifecycle/network/ambiguity, endpoint completeness and bounded corridor loading fixtures (synthetic data, not production)');
+  console.log('PASS actual v2 UI route, clicked-edge section, individual segment, existing corridor reference, node/gauge/lifecycle/network/ambiguity, endpoint completeness and bounded corridor loading fixtures (synthetic data, not production)');
  }finally{await browser.close();}
 })().catch(e=>{console.error(e);process.exit(1)});
