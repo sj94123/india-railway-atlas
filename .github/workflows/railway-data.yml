@@ -3,7 +3,7 @@ on:
   workflow_dispatch:
     inputs:
       mode:
-        description: 'Verify existing release (read-only) or rebuild from OSM'
+        description: 'Verify existing release only; rebuild blocked until reviewed promotion exists'
         type: choice
         options: [verify, rebuild]
         default: verify
@@ -26,7 +26,7 @@ on:
   schedule:
     - cron: '23 4 * * 1'
 permissions:
-  contents: write
+  contents: read
 concurrency:
   group: railway-data
   cancel-in-progress: false
@@ -36,69 +36,24 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     env:
-      VERIFY_ONLY: ${{ github.event_name == 'workflow_dispatch' && inputs.mode == 'verify' }}
+      VERIFY_ONLY: 'true'
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ (github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.mode == 'verify')) && github.sha || 'main' }}
+          ref: ${{ github.sha }}
+          persist-credentials: false
           fetch-depth: 0
-      - name: Select push mode from actual extractor change
-        if: github.event_name == 'push'
-        env:
-          PUSH_BEFORE: ${{ github.event.before }}
-          PUSH_AFTER: ${{ github.sha }}
+      - name: Fail closed on legacy rebuild request
         run: |
-          set -euo pipefail
-          test "$(git rev-parse HEAD)" = "$PUSH_AFTER"
-          git cat-file -e "$PUSH_BEFORE^{commit}"
-          if git diff --quiet "$PUSH_BEFORE" "$PUSH_AFTER" -- scripts/extract.py; then
-            echo "VERIFY_ONLY=true" >> "$GITHUB_ENV"
-            echo "Release gate maintenance only: verify exact push, no extraction"
-          else
-            rc=$?
-            test "$rc" = 1
-            echo "VERIFY_ONLY=false" >> "$GITHUB_ENV"
-            echo "Extractor changed: rebuild"
+          if [ "${{ github.event_name }}" = workflow_dispatch ] && [ "${{ inputs.mode }}" != verify ]; then
+            echo "Legacy rebuild/publication disabled; reviewed candidate promotion not implemented"
+            exit 1
           fi
+          test "$VERIFY_ONLY" = true
+          test "$(git rev-parse HEAD)" = "${{ github.sha }}"
       - name: Record checked-out base
         run: git rev-parse HEAD > "$RUNNER_TEMP/atlas-base"
-      - name: Install extraction tools
-        if: env.VERIFY_ONLY != 'true'
-        run: |
-          sudo apt-get update -q
-          sudo apt-get install -y osmium-tool
-          python -m pip install osmium
-      - name: Download India OSM extract
-        if: env.VERIFY_ONLY != 'true'
-        run: |
-          set -euo pipefail
-          for url in \
-            https://download.geofabrik.de/asia/india-latest.osm.pbf \
-            https://download-ext2.geofabrik.de/asia/india-latest.osm.pbf; do
-            rm -f india.osm.pbf
-            if curl --fail --location --retry 2 --retry-all-errors --retry-delay 5 --connect-timeout 20 --max-time 1500 "$url" -o india.osm.pbf && osmium fileinfo india.osm.pbf; then
-              exit 0
-            fi
-          done
-          echo "All public download endpoints failed"
-          exit 1
-      - name: Filter railway features
-        if: env.VERIFY_ONLY != 'true'
-        run: osmium tags-filter india.osm.pbf 'w/railway=rail,narrow_gauge,construction,proposed,disused,abandoned' 'w/construction:railway' 'w/proposed:railway' 'nwr/railway=station,halt' -o rail.osm.pbf --overwrite
-      - name: Generate static data
-        if: env.VERIFY_ONLY != 'true'
-        run: |
-          python -m py_compile scripts/extract.py
-          find data -maxdepth 1 -regextype posix-extended -regex 'data/[0-9]+_[0-9]+\.json' -delete
-          python scripts/extract.py rail.osm.pbf
-          python -c "import json; a=json.load(open('data/station-audit.json')); assert a['raw_station_sources'].get('way',0)>0; assert any(s['tags'].get('ref')=='NAD' or s['tags'].get('railway:ref')=='NAD' for s in json.load(open('data/stations.json'))), 'Nagda still missing'; print('Recovered area records:',len(a['recovered_area_stations'])); print('New codes:',len(a['new_codes']))"
-          python -m json.tool data/manifest.json
-          du -sh data
-          test "$(du -sb data | cut -f1)" -lt 90000000
-          mkdir "$RUNNER_TEMP/snapshot"
-          cp data/*.json "$RUNNER_TEMP/snapshot/"
       - name: Stage committed snapshot for verification only
-        if: env.VERIFY_ONLY == 'true'
         run: |
           mkdir "$RUNNER_TEMP/snapshot"
           cp data/*.json "$RUNNER_TEMP/snapshot/"
@@ -140,68 +95,15 @@ jobs:
           for w in ways.values():
               g=w['geometry']; points=[[p['lat'],p['lon']] for i,p in enumerate(g) if i==0 or i==len(g)-1 or i%8==0]
               overview.append({'tags':w['tags'],'geometry':points})
-          if os.environ['VERIFY_ONLY']=='true':
-              assert load('overview.json')==overview, 'Committed overview does not match tiles'
-          else:
-              (root/'overview.json').write_text(json.dumps(overview,separators=(',',':'),ensure_ascii=False),encoding='utf-8')
+          assert load('overview.json')==overview, 'Committed overview does not match tiles'
           print('Validated snapshot:',m['generated'],len(stations),'stations',len(cells),'cells',len(ways),'ways; NAD:',nad)
           PY
       - name: Test station identity before publication
         run: python scripts/test_station_identity.py -v
-      - name: Preserve validated snapshot for recovery
-        if: env.VERIFY_ONLY != 'true'
-        uses: actions/upload-artifact@v4
-        with:
-          name: railway-data
-          path: ${{ runner.temp }}/snapshot/
-          retention-days: 7
-          if-no-files-found: error
-      - name: Publish validated files atomically
-        if: env.VERIFY_ONLY != 'true'
-        run: |
-          set -euo pipefail
-          git config user.name "railway-data-bot"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          base=$(cat "$RUNNER_TEMP/atlas-base")
-          git restore --worktree --staged -- data/
-          git clean -f -- data/
-          for attempt in 1 2 3; do
-            git fetch origin main
-            git merge-base --is-ancestor "$base" origin/main
-            git diff --exit-code "$base" origin/main -- data/ scripts/extract.py scripts/station_identity.py scripts/test_station_identity.py scripts/verify_deployed_tiles.py .github/workflows/railway-data.yml
-            git checkout --detach origin/main
-            python - <<'PY'
-          import datetime, json, os, pathlib, re, shutil
-          root=pathlib.Path(os.environ['RUNNER_TEMP'])/'snapshot'; dest=pathlib.Path('data')
-          new=json.loads((root/'manifest.json').read_text())
-          current=json.loads((dest/'manifest.json').read_text())
-          parse=datetime.datetime.fromisoformat
-          assert parse(new['generated'])>parse(current['generated']), 'Stale or already published snapshot; refusing overwrite'
-          keys=set(new['cells'])
-          for p in dest.glob('*.json'):
-              if re.fullmatch(r'[0-9]+_[0-9]+',p.stem) and p.stem not in keys: p.unlink()
-          for name in ['manifest.json','stations.json','station-audit.json','overview.json']+[k+'.json' for k in sorted(keys)]:
-              shutil.copyfile(root/name,dest/name)
-          PY
-            git add data/
-            git diff --cached --quiet && { echo "No snapshot changes"; exit 1; }
-            git commit -m "Publish coherent validated OSM railway snapshot"
-            if git push origin HEAD:main; then
-              git rev-parse HEAD > "$RUNNER_TEMP/atlas-release"
-              exit 0
-            fi
-            git reset --hard origin/main
-            sleep 5
-          done
-          exit 1
       - name: Pin exact release revision for verification
         run: |
           set -euo pipefail
-          if [ "$VERIFY_ONLY" = true ]; then
-            release=$(cat "$RUNNER_TEMP/atlas-base")
-          else
-            release=$(cat "$RUNNER_TEMP/atlas-release")
-          fi
+          release=$(cat "$RUNNER_TEMP/atlas-base")
           test "$(git rev-parse HEAD)" = "$release"
           echo "Expected deployed data from commit $release"
           echo "ATLAS_RELEASE=$release" >> "$GITHUB_ENV"

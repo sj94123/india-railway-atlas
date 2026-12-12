@@ -53,7 +53,9 @@ def classification(tags):
                  if tags.get(k)]
     return "|".join([tags.get("railway") or "unknown", *lifecycle,
                      "service=" + (tags.get("service") or "unspecified"),
-                     "gauge=" + (tags.get("gauge") or "unspecified")])
+                     "gauge=" + (tags.get("gauge") or "unspecified"),
+                     "tracks=" + (tags.get("tracks") or "unspecified"),
+                     "usage=" + (tags.get("usage") or "unspecified")])
 
 
 def metres(a, b):

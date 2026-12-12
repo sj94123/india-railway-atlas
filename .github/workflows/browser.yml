@@ -11,14 +11,27 @@ on:
       - 'scripts/filter_railway.py'
       - 'tools/topology_snapshot.py'
       - 'tools/railway_coverage.py'
+      - 'tools/stage_candidate.py'
+      - '.github/workflows/railway-data.yml'
       - 'data/**'
       - '.github/workflows/browser.yml'
   workflow_dispatch:
+    inputs:
+      mode:
+        type: choice
+        options: [test, stage]
+        default: test
+      source_name:
+        description: 'Exact dated Geofabrik India PBF filename (stage only)'
+        type: string
+      candidate_sha:
+        description: 'Exact reviewed candidate commit (stage only)'
+        type: string
 permissions:
   contents: read
 jobs:
   browser:
-    if: github.event.repository.private == false
+    if: github.event.repository.private == false && (github.event_name != 'workflow_dispatch' || inputs.mode == 'test')
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
@@ -37,6 +50,7 @@ jobs:
       - name: Pinned baseline railway coverage and synthetic comparison
         run: |
           python tests/test_railway_coverage.py -v
+          python tests/test_stage_candidate.py -v
           git fetch --no-tags --depth=1 origin 7a6e8504d40702ac2afa7b52cb787f3681dac608
           python tools/railway_coverage.py --baseline data
       - run: npm install --no-save playwright@1.56.1
@@ -51,3 +65,54 @@ jobs:
           trap 'kill "$server" || true' EXIT
           curl --retry 10 --retry-connrefused --retry-delay 1 --fail --silent "$ATLAS_URL" -o /dev/null
           node tests/browser.cjs
+
+  stage:
+    # Manual, exact candidate branch only. Never PR/push/schedule or main.
+    if: github.event.repository.private == false && github.event_name == 'workflow_dispatch' && inputs.mode == 'stage' && github.ref == 'refs/heads/p1-topology-contract'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    concurrency:
+      group: railway-candidate-staging
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Verify explicit candidate revision and dated filename
+        env:
+          CANDIDATE_SHA: ${{ inputs.candidate_sha }}
+          SOURCE_NAME: ${{ inputs.source_name }}
+        run: |
+          set -euo pipefail
+          test "$CANDIDATE_SHA" = "$(git rev-parse HEAD)"
+          test "$CANDIDATE_SHA" = "$GITHUB_SHA"
+          [[ "$SOURCE_NAME" =~ ^india-[0-9]{6}\.osm\.pbf$ ]]
+          git fetch --no-tags --depth=1 origin 7a6e8504d40702ac2afa7b52cb787f3681dac608
+      - name: Install candidate tooling
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y osmium-tool
+          python -m pip install osmium==4.4.0
+      - name: Download pinned provider extract and checksum over HTTPS
+        env:
+          SOURCE_NAME: ${{ inputs.source_name }}
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          base=https://download.geofabrik.de/asia
+          curl --fail --proto '=https' --proto-redir '=https' --location --retry 2 --max-time 60 "$base/$SOURCE_NAME.md5" -o provider.md5
+          curl --fail --proto '=https' --proto-redir '=https' --location --retry 2 --max-time 1500 "$base/$SOURCE_NAME" -o "$SOURCE_NAME"
+      - name: Generate and reconcile isolated snapshot
+        env:
+          SOURCE_NAME: ${{ inputs.source_name }}
+        run: |
+          set -euo pipefail
+          python tools/stage_candidate.py stage --source "$RUNNER_TEMP/$SOURCE_NAME" --checksum "$RUNNER_TEMP/provider.md5" --name "$SOURCE_NAME" --output "$RUNNER_TEMP/railway-candidate" --revision "$GITHUB_SHA"
+          sha256sum "$RUNNER_TEMP/railway-candidate/bundle/candidate-binding.json"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: railway-v2-staged-not-accepted
+          path: ${{ runner.temp }}/railway-candidate/bundle/
+          retention-days: 7
+          if-no-files-found: error
