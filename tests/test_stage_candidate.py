@@ -1,0 +1,195 @@
+import json
+import os
+import pathlib
+import shutil
+import subprocess
+import textwrap
+import sys
+import tempfile
+import unittest
+
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1] / "tools"))
+from stage_candidate import (PINNED_BASELINE, source_urls, provider_checksum, md5, inventory, write,
+                             verify_bundle, expected_files, digest)
+
+class Candidate(unittest.TestCase):
+    def test_provider(self):
+        name = "india-261210.osm.pbf"
+        self.assertTrue(source_urls(name)[1].endswith(name + ".md5"))
+        for bad in ("india-latest.osm.pbf", "../india-261210.osm.pbf", "india-261299.osm.pbf"):
+            with self.assertRaises(ValueError):
+                source_urls(bad)
+        self.assertEqual(provider_checksum("a"*32 + "  " + name + "\n", name), "a"*32)
+        for bad in ("a"*32 + "  wrong.pbf\n", "a"*32 + "  " + name + "\nextra", "x"*32 + "  " + name):
+            with self.assertRaises(ValueError):
+                provider_checksum(bad, name)
+        with tempfile.TemporaryDirectory() as tmp:
+            p = pathlib.Path(tmp) / "bytes"
+            p.write_bytes(b"abc")
+            self.assertEqual(md5(p), "900150983cd24fb0d6963f7d28e17f72")
+
+    def test_binding_integrity_only(self):
+        # Synthetic metadata exercises the preflight, not a real staging run.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            snap = root / "snapshot"; snap.mkdir()
+            name = "india-261210.osm.pbf"
+            url, checksum_url = source_urls(name)
+            rev, base_rev = "1"*40, "2"*40
+            sha, filt = "a"*64, "b"*64
+            base = {n: "c"*64 for n in ("manifest.json","stations.json","station-audit.json","overview.json","20_75.json")}
+            m = {"topologySchemaVersion":2,"prototype":True,"fixture":False,"stations":1,"cells":["20_75"],
+                 "inputEvidence":{"filteredInputSha256":filt,"filteredInputBytes":11},
+                 "baseline":{"commit":base_rev,"manifestSha256":base["manifest.json"],"stationsSha256":base["stations.json"]}}
+            for n in expected_files(m):
+                (root / n).write_text("{}")
+            (root / "provider.md5").write_text("d"*32 + "  " + name + "\n")
+            def replace(path,obj):
+                path.unlink(); write(path,obj)
+            replace(snap/"manifest.json",m)
+            replace(root/"filter-evidence.json",{"fixture":False,"upstream":{"url":url,"sha256":sha,"bytes":22,"replicationTimestamp":"2026-12-10T00:00:00Z"},
+                    "filtered":{"sha256":filt,"bytes":11}})
+            replace(root/"source-validation.json",{"externalSourceWays":{},"stations":1})
+            replace(root/"coverage.json",{"baselineCommit":base_rev,"baselineSha256":{k:v for k,v in base.items()
+                   if k in ("manifest.json","20_75.json")}})
+            binding={"schemaVersion":1,"status":"staged-not-accepted","candidateCommit":rev,"baselineCommit":base_rev,
+                     "baselineSha256":base,"builtAt":"2026-12-12T00:00:00Z","source":{"filename":name,"url":url,"checksumUrl":checksum_url,
+                     "providerMd5":"d"*32,"providerMd5Verified":True,"sha256":sha,"bytes":22,"replicationTimestamp":"2026-12-10T00:00:00Z"},"files":inventory(root)}
+            path=root/"candidate-binding.json";write(path,binding)
+            reviewed=digest(path)
+            verify=lambda:verify_bundle(root,reviewed,revision=rev,baseline_revision=base_rev)
+            verify()
+            with self.assertRaisesRegex(ValueError,"digest mismatch"):
+                verify_bundle(root,"0"*64,revision=rev,baseline_revision=base_rev)
+            (root/"extra").write_text("unexpected")
+            with self.assertRaisesRegex(ValueError,"file set"):
+                verify()
+            (root/"extra").unlink()
+            (snap/"stations.json").write_text("modified")
+            with self.assertRaisesRegex(ValueError,"hash mismatch"):
+                verify()
+            (snap/"stations.json").write_text("{}")
+            m["fixture"]=True
+            replace(snap/"manifest.json",m)
+            binding["files"]=inventory(root);replace(path,binding)
+            with self.assertRaisesRegex(ValueError,"nonfixture"):
+                verify_bundle(root,digest(path),revision=rev,baseline_revision=base_rev)
+
+class StagingIntegration(unittest.TestCase):
+    def test_real_fixture_pipeline_and_release_guards(self):
+        import osmium
+        root = pathlib.Path(__file__).resolve().parents[1]
+        revision = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=root, text=True).strip()
+        cli = [sys.executable, str(root / "tools/stage_candidate.py")]
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp = pathlib.Path(tmp)
+            raw = tmp / "raw.osm.pbf"
+            name = "india-200102.osm.pbf"
+            source = tmp / name
+            with osmium.SimpleWriter(str(raw)) as writer:
+                for nid in range(1, 7):
+                    tags = ({"railway":"station", "name":"Synthetic endpoint "+str(nid), "ref":"FIX"+str(nid)}
+                            if nid in (1, 3) else {})
+                    writer.add_node(osmium.osm.mutable.Node(id=nid, location=(77.0+nid*.001,22.0), tags=tags))
+                for wid, nodes, tags in [(101,[1,2,3],{"railway":"rail","gauge":"1676"}),
+                                         (102,[3,4],{"disused:railway":"rail"}),
+                                         (103,[5,6],{"highway":"residential"})]:
+                    writer.add_way(osmium.osm.mutable.Way(id=wid,nodes=nodes,tags=tags))
+            subprocess.run(["osmium","cat",str(raw),"-o",str(source),
+                            "--output-header=osmosis_replication_timestamp=2020-01-02T03:04:05Z"],check=True)
+            checksum = tmp / "local.md5"
+            def command(output, rev=revision):
+                return cli + ["stage","--fixture","--source",str(source),"--checksum",str(checksum),
+                              "--name",name,"--output",str(output),"--revision",rev]
+            def fail(args, message):
+                p = subprocess.run(args,cwd=root,capture_output=True,text=True)
+                self.assertNotEqual(p.returncode,0,p.stdout+p.stderr)
+                self.assertIn(message,p.stdout+p.stderr)
+            checksum.write_text("0"*32+"  "+name+"\n")
+            fail(command(tmp/"bad-checksum"),"provider MD5 mismatch")
+            self.assertFalse((tmp/"bad-checksum").exists())
+            checksum.write_text(md5(source)+"  "+name+"\n")
+            fail(command(tmp/"wrong-revision","0"*40),"candidate checkout revision mismatch")
+            self.assertFalse((tmp/"wrong-revision").exists())
+            out = tmp/"staged"
+            subprocess.run(command(out),cwd=root,check=True)
+            bundle = out/"bundle"
+            binding_path = bundle/"candidate-binding.json"
+            reviewed = digest(binding_path)
+            binding = json.loads(binding_path.read_text())
+            manifest = json.loads((bundle/"snapshot/manifest.json").read_text())
+            filter_evidence = json.loads((bundle/"filter-evidence.json").read_text())
+            validation = json.loads((bundle/"source-validation.json").read_text())
+            coverage = json.loads((bundle/"coverage.json").read_text())
+            self.assertEqual(binding["status"],"fixture-not-promotable")
+            self.assertEqual(binding["source"]["replicationTimestamp"],"2020-01-02T03:04:05Z")
+            self.assertNotEqual(binding["builtAt"],binding["source"]["replicationTimestamp"])
+            self.assertTrue(manifest["fixture"])
+            self.assertTrue(filter_evidence["fixture"])
+            self.assertIsNone(filter_evidence["upstream"]["url"])
+            self.assertIsNone(binding["source"]["url"])
+            self.assertFalse(binding["source"]["providerMd5Verified"])
+            self.assertTrue(binding["source"]["localFixtureChecksumVerified"])
+            self.assertEqual(manifest["stations"],2)
+            self.assertEqual(validation["externalSourceWays"]["includedWays"],2)
+            self.assertEqual(coverage["candidateMappedWayCount"],2)
+            self.assertEqual(coverage["baselineWayCount"],62856)
+            def verify(path=bundle, sha=reviewed, rev=revision, base=PINNED_BASELINE, fixture=True):
+                return cli+["verify","--bundle",str(path),"--binding-sha256",sha,
+                            "--revision",rev,"--baseline-revision",base]+(["--allow-fixture"] if fixture else [])
+            subprocess.run(verify(),cwd=root,check=True)
+            fail(verify(fixture=False),"fixture bundle rejected")
+            fail(verify(sha="0"*64),"reviewed binding digest mismatch")
+            fail(verify(rev="0"*40),"wrong staged revisions")
+            fail(verify(base="0"*40),"wrong staged revisions")
+            fail(command(out),"fresh output outside checkout")
+            for label, filename, payload in [
+                ("tamper","snapshot/stations.json",b"[]"),
+                ("missing","snapshot/overview.json",None),
+                ("mixed","snapshot/"+manifest["cells"][0]+".json",
+                 (root/"data/manifest.json").read_bytes()),
+                ("checksum","provider.md5",b"wrong")
+            ]:
+                broken=tmp/label
+                shutil.copytree(bundle,broken)
+                p=broken/filename
+                if payload is None:
+                    p.unlink()
+                else:
+                    p.write_bytes(payload)
+                fail(verify(broken),"bundle file set or hash mismatch")
+            # Rebinding bytes does not make inconsistent source evidence valid.
+            broken=tmp/"rebound"
+            shutil.copytree(bundle,broken)
+            e=broken/"filter-evidence.json"
+            obj=json.loads(e.read_text());obj["filtered"]["sha256"]="0"*64
+            e.unlink();write(e,obj)
+            bp=broken/"candidate-binding.json"
+            obj=json.loads(bp.read_text());obj["files"]=inventory(broken)
+            bp.unlink();write(bp,obj)
+            fail(verify(broken,digest(bp)),"source/filter/snapshot binding mismatch")
+            # Execute the actual embedded legacy release validator, not a copy.
+            release=(root/".github/workflows/railway-data.yml").read_text()
+            code=textwrap.dedent(release.split("          python - <<'PY'\n",1)[1].split("          PY\n",1)[0])
+            env={**os.environ,"RUNNER_TEMP":str(bundle)}
+            p=subprocess.run([sys.executable,"-c",code],env=env,capture_output=True,text=True)
+            self.assertNotEqual(p.returncode,0)
+            self.assertIn("Only legacy production snapshots supported",p.stderr)
+            self.assertIn("contents: read",release)
+            self.assertIn("persist-credentials: false",release)
+            self.assertIn("Legacy rebuild/publication disabled",release)
+            browser=(root/".github/workflows/browser.yml").read_text()
+            stage=browser.split("\n  stage:\n",1)[1]
+            self.assertIn("github.event_name == 'workflow_dispatch'",stage)
+            self.assertIn("inputs.mode == 'stage'",stage)
+            self.assertIn("refs/heads/p1-topology-contract",stage)
+            self.assertIn("contents: read",browser)
+            self.assertIn("persist-credentials: false",stage)
+            self.assertNotIn("--fixture",stage)
+            self.assertNotIn("git push",stage)
+            self.assertEqual(subprocess.check_output(
+                ["git","status","--porcelain","--untracked-files=no"],cwd=root,text=True),"")
+            print("Real PBF filter/extract/reconcile/bundle/verify and legacy rejection passed; fixture never promotable")
+
+if __name__=="__main__":
+    unittest.main()

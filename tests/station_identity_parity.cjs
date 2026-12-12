@@ -7,8 +7,14 @@ const html=fs.readFileSync('index.html','utf8');
 const start=html.indexOf('const stationIdentityCache=new WeakMap();');
 const end=html.indexOf('const supplementalStations=',start);
 assert.ok(start>=0&&end>start,'Missing actual UI identity policy boundaries');
+// Mirror the real page's synchronous dependency order, not a copied classifier.
+const dependency=html.match(/<script\s+src=["']topology\.js["']\s*><\/script>/i);
+assert.ok(dependency&&dependency.index<start,'topology.js must load before inline station identity policy');
 const ctx=vm.createContext({});
-vm.runInContext(html.slice(start,end),ctx);
+ctx.window=ctx;
+vm.runInContext(fs.readFileSync('topology.js','utf8'),ctx,{filename:'topology.js'});
+assert.equal(typeof ctx.AtlasTopology?.networkScope,'function','Actual topology.js network classifier must be available');
+vm.runInContext(html.slice(start,end),ctx,{filename:'index.html:stationIdentity'});
 const stations=JSON.parse(fs.readFileSync('data/stations.json','utf8'));
 const manifest=JSON.parse(fs.readFileSync('data/manifest.json','utf8'));
 assert.equal(stations.length,manifest.stations);

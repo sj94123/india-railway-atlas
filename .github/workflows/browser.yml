@@ -6,20 +6,58 @@ on:
       - '**/*.js'
       - '**/*.css'
       - 'tests/**'
+      - 'scripts/station_identity.py'
+      - 'scripts/extract.py'
+      - 'scripts/filter_railway.py'
+      - 'tools/topology_snapshot.py'
+      - 'tools/railway_coverage.py'
+      - 'tools/stage_candidate.py'
+      - '.github/workflows/railway-data.yml'
       - 'data/**'
       - '.github/workflows/browser.yml'
   workflow_dispatch:
+    inputs:
+      mode:
+        type: choice
+        options: [test, stage]
+        default: test
+      source_name:
+        description: 'Exact dated Geofabrik India PBF filename (stage only)'
+        type: string
+      free_storage_confirmed:
+        description: 'Owner verified existing free artifact/Packages headroom of at least 200 MiB; no paid usage'
+        type: boolean
+        default: false
+      candidate_sha:
+        description: 'Exact reviewed candidate commit (stage only)'
+        type: string
 permissions:
   contents: read
 jobs:
   browser:
-    if: github.event.repository.private == false
+    if: github.event.repository.private == false && (github.event_name != 'workflow_dispatch' || inputs.mode == 'test')
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
       - name: Compare actual UI identity policy with Python audit
         run: node tests/station_identity_parity.cjs
+      - name: Reference topology contract and encoding baseline
+        run: node tests/topology_contract.cjs
+      - name: Actual isolated extractor v2 synthetic PBF
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y osmium-tool
+          python -m pip install osmium==4.4.0
+          python tests/test_filter_railway.py -v
+          python tests/test_extract_topology.py -v
+      - name: Pinned baseline railway coverage and synthetic comparison
+        run: |
+          python tests/test_railway_coverage.py -v
+          git fetch --no-tags --depth=1 origin 7a6e8504d40702ac2afa7b52cb787f3681dac608
+          python tests/test_stage_resources.py -v
+          python tests/test_stage_candidate.py -v
+          python tools/railway_coverage.py --baseline data
       - run: npm install --no-save playwright@1.56.1
       - run: npx playwright install --with-deps chromium
       - name: Test checked-out candidate locally
@@ -32,3 +70,83 @@ jobs:
           trap 'kill "$server" || true' EXIT
           curl --retry 10 --retry-connrefused --retry-delay 1 --fail --silent "$ATLAS_URL" -o /dev/null
           node tests/browser.cjs
+          node tests/topology_browser.cjs
+
+  stage:
+    # Manual, exact candidate branch only. Never PR/push/schedule or main.
+    if: github.event.repository.private == false && github.event_name == 'workflow_dispatch' && inputs.mode == 'stage' && github.ref == 'refs/heads/p1-topology-contract'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    concurrency:
+      group: railway-candidate-staging
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Verify explicit candidate revision and dated filename
+        env:
+          CANDIDATE_SHA: ${{ inputs.candidate_sha }}
+          SOURCE_NAME: ${{ inputs.source_name }}
+        run: |
+          set -euo pipefail
+          test "$CANDIDATE_SHA" = "$(git rev-parse HEAD)"
+          test "$CANDIDATE_SHA" = "$GITHUB_SHA"
+          [[ "$SOURCE_NAME" =~ ^india-[0-9]{6}\.osm\.pbf$ ]]
+          git fetch --no-tags --depth=1 origin 7a6e8504d40702ac2afa7b52cb787f3681dac608
+      - name: Install candidate tooling
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y osmium-tool
+          python -m pip install osmium==4.4.0
+      - name: Fail closed on unconfirmed storage or inadequate runner capacity
+        env:
+          FREE_STORAGE_CONFIRMED: ${{ inputs.free_storage_confirmed }}
+        run: |
+          set -euo pipefail
+          df -h "$RUNNER_TEMP"
+          free -h
+          python tools/stage_resources.py preflight "$RUNNER_TEMP"
+      - name: Download pinned provider extract and checksum over HTTPS
+        env:
+          SOURCE_NAME: ${{ inputs.source_name }}
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          base=https://download.geofabrik.de/asia
+          export SOURCE_NAME base
+          /usr/bin/time -v timeout --kill-after=5s 1495s bash -euc '
+            (ulimit -f 64; curl --fail --proto "=https" --proto-redir "=https" --location --retry 2 --retry-max-time 60 --max-time 60 --max-filesize 65536 "$base/$SOURCE_NAME.md5" -o provider.md5)
+            (ulimit -f 2097152; curl --fail --proto "=https" --proto-redir "=https" --location --retry 2 --retry-max-time 1400 --max-time 1400 --max-filesize 2147483648 "$base/$SOURCE_NAME" -o "$SOURCE_NAME")
+          '
+          test "$(stat -c %s provider.md5)" -le 65536
+          test "$(stat -c %s "$SOURCE_NAME")" -le 2147483648
+          df -h "$RUNNER_TEMP"
+      - name: Generate and reconcile isolated snapshot
+        env:
+          SOURCE_NAME: ${{ inputs.source_name }}
+        run: |
+          set -euo pipefail
+          /usr/bin/time -v python tools/stage_candidate.py stage --source "$RUNNER_TEMP/$SOURCE_NAME" --checksum "$RUNNER_TEMP/provider.md5" --name "$SOURCE_NAME" --output "$RUNNER_TEMP/railway-candidate" --revision "$GITHUB_SHA"
+          sha256sum "$RUNNER_TEMP/railway-candidate/bundle/candidate-binding.json"
+      - name: Verify bound bundle and enforce upload cap
+        env:
+          FREE_STORAGE_CONFIRMED: ${{ inputs.free_storage_confirmed }}
+        run: |
+          set -euo pipefail
+          bundle="$RUNNER_TEMP/railway-candidate/bundle"
+          python tools/stage_resources.py bundle "$bundle"
+          binding_sha=$(sha256sum "$bundle/candidate-binding.json" | cut -d ' ' -f 1)
+          python tools/stage_candidate.py verify --bundle "$bundle" --binding-sha256 "$binding_sha" --revision "$GITHUB_SHA" --baseline-revision 7a6e8504d40702ac2afa7b52cb787f3681dac608
+          df -h "$RUNNER_TEMP"
+      - uses: actions/upload-artifact@v4
+        if: success() && inputs.free_storage_confirmed == true
+        with:
+          name: railway-v2-staged-not-accepted
+          path: ${{ runner.temp }}/railway-candidate/bundle/
+          retention-days: 1
+          if-no-files-found: error
+      - name: Report final free disk
+        if: always()
+        run: df -h "$RUNNER_TEMP"
