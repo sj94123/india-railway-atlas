@@ -1,0 +1,146 @@
+{
+  "schemaVersion": 1,
+  "runId": 49080806091,
+  "artifactId": 16661993277,
+  "archiveSha256": "d5b535ab407cf4bba4a3a019de55c0573525b5ae7a549b33933fd25aafd09455",
+  "manifestSha256": "502d476a799991a6c388474431aa5077baeeb97a46e7342fdd227c6e45d4374d",
+  "stationsSha256": "5b69356646a09a9bf20011cdc883f1e2691996884930e24d956376fd3e6d76be",
+  "snapshotCommit": "e34e145a015b074c03fdc745c3bcda95c163e0fe",
+  "baselineCommit": "7a6e8504d40702ac2afa7b52cb787f3681dac608",
+  "engineBlob": "462567c6fcebda6b2483b7d2d2e46e247d7773b3",
+  "filteredInputSha256": "293fb5143309f2fdaceb599d0c51f53f46d4ec902e9645966ff136fe25a16dac",
+  "previousReplayReportSha256": "eb68874228d5753d570e2d027e927f2f3259bce88ec247bf829d5577c72b1b4d",
+  "source": "Issue #1 comments 7678495796 and 7678933372; provisional mapped routing, not official mileage or station ownership. Distances rounded to 0.001 km; tolerance 0.001 km. Previous report digest records prior evidence, not the new report format.",
+  "stations": {
+    "INDB": "560706957",
+    "DWX": "664210317",
+    "UJN": "664194936",
+    "MKC": "664256999",
+    "RTM": "747164567",
+    "NAD": "osm-way-1363299986",
+    "BPL": "12088458538",
+    "BSL": "2669107246",
+    "NDLS": "6131069513",
+    "GZB": "6354716753",
+    "MMCT": "2630075008",
+    "NZM": "1988585233",
+    "CSMT": "12176277888",
+    "HWH": "3321321335",
+    "GHY": "2669094329",
+    "BRC": "2669085037",
+    "ST": "414782961",
+    "BVI": "3347009325",
+    "JL": "606355995",
+    "NK": "794350354"
+  },
+  "pairs": [
+    [
+      "INDB",
+      "DWX",
+      "1534503410:0:9",
+      "207555742:0:3",
+      38.866,
+      8,
+      true
+    ],
+    [
+      "DWX",
+      "UJN",
+      "207555742:0:3",
+      "1157765264:0:0",
+      40.503,
+      8,
+      true
+    ],
+    [
+      "DWX",
+      "MKC",
+      "207555742:0:3",
+      "667914848:0:1",
+      36.317,
+      8,
+      false
+    ],
+    [
+      "RTM",
+      "NAD",
+      "60144825:0:4",
+      "807749573:0:1",
+      41.495,
+      8,
+      false
+    ],
+    [
+      "BPL",
+      "BSL",
+      "372800724:0:10",
+      "202307555:0:1",
+      398.858,
+      8,
+      true
+    ],
+    [
+      "NDLS",
+      "GZB",
+      null,
+      "1316288836:0:2",
+      23.697,
+      8,
+      false
+    ],
+    [
+      "NDLS",
+      "MMCT",
+      null,
+      "807549712:0:10",
+      1386.355,
+      40,
+      true
+    ],
+    [
+      "NZM",
+      "CSMT",
+      "312031917:0:7",
+      "1314987916:0:0",
+      1384.063,
+      40,
+      true
+    ],
+    [
+      "HWH",
+      "GHY",
+      null,
+      "1318071812:0:9",
+      969.32,
+      48,
+      true
+    ],
+    [
+      "BRC",
+      "ST",
+      "966956028:0:8",
+      "1328060987:0:0",
+      129.837,
+      8,
+      true
+    ],
+    [
+      "ST",
+      "BVI",
+      "1328060987:0:0",
+      "376043042:0:5",
+      233.651,
+      8,
+      true
+    ],
+    [
+      "JL",
+      "NK",
+      "399105841:0:8",
+      "359268684:0:11",
+      233.057,
+      8,
+      true
+    ]
+  ]
+}

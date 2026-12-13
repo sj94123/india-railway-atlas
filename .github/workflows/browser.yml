@@ -48,6 +48,21 @@ jobs:
         run: |
           node tests/selected_anchor.cjs
           PYTHONPATH=scripts python tests/station_association_test.py -v
+      - name: Replay retained nationwide source (historical, not production)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          artifact=16661993277
+          url="repos/$GITHUB_REPOSITORY/actions/artifacts/$artifact"
+          # One-day historical source: explicitly report when unavailable after expiry.
+          # Do not require a new nationwide download, access changes, or new paid storage.
+          if [[ "$(date -u +%s)" -ge "$(date -u -d '2026-12-14T07:28:51Z' +%s)" ]]; then
+            echo "::notice::Historical #51 artifact expired; nationwide replay NOT RUN. Review a new source-bound oracle before acceptance."
+          else
+            gh api "$url/zip" > "$RUNNER_TEMP/nationwide-replay.zip"
+            node tests/nationwide_replay.cjs "$RUNNER_TEMP/nationwide-replay.zip"
+          fi
       - name: Actual isolated extractor v2 synthetic PBF
         run: |
           sudo apt-get update -q
