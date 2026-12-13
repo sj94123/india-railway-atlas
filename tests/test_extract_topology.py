@@ -300,6 +300,8 @@ class ExtractTopology(unittest.TestCase):
                 116:{"railway":"rail","service":"yard"},
                 117:{"railway":"rail","construction:railway":"mystery"},
                 118:{"railway":"station","area":"yes","ref":"AREA"},
+                119:{"railway":"odd value","construction:railway":"rail"},
+                120:{"railway":"odd  value","proposed:railway":"rail","service":"yard"},
             }
             with osmium.SimpleWriter(str(source)) as writer:
                 for nid,location,tags in [(1,(77.1,22.1),{"railway":"halt","name":"Uncoded fixture"}),
@@ -315,11 +317,13 @@ class ExtractTopology(unittest.TestCase):
             m=json.loads((out/"manifest.json").read_text())
             a=json.loads((out/"way-audit.json").read_text())
             self.assertEqual(set(a),{str(i) for i in range(101,108)})
-            self.assertEqual(set(m["railEligibility"]["excludedWayIds"]),{str(i) for i in range(108,119)})
+            self.assertEqual(set(m["railEligibility"]["excludedWayIds"]),{str(i) for i in range(108,121)})
             self.assertEqual(m["railEligibility"]["excludedWayIds"],metrics["externalSourceWays"]["excludedWayIds"])
             self.assertEqual(m["railEligibility"]["excludedWayIds"]["110"],"nonrail-lifecycle:lifecycle|abandoned:railway")
             self.assertEqual(m["railEligibility"]["excludedWayIds"]["112"],"unresolved-lifecycle:construction")
             self.assertEqual(m["railEligibility"]["excludedWayIds"]["114"],"conflicting-rail-type:rail|proposed:railway")
+            self.assertEqual(m["railEligibility"]["excludedWayIds"]["119"],"nonrail-direct:odd value|construction:railway")
+            self.assertEqual(m["railEligibility"]["excludedWayIds"]["120"],"service:yard:odd  value|proposed:railway")
             station=json.loads((out/"station-audit.json").read_text())
             self.assertEqual(station["new_codes"],["AREA","GOOD"])
             self.assertEqual([s["id"] for s in station["missing_codes"]],[1])

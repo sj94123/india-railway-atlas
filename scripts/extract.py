@@ -68,8 +68,8 @@ def v2_exclusion(t):
     states=("construction","proposed","disused","abandoned")
     rail=("rail","narrow_gauge")
     flags=[s+":railway" for s in states if t.get(s+":railway")]
-    category=(kind or "lifecycle")+(" "+" ".join(flags) if flags else "")
-    category=category.replace(" ","|")
+    # Delimit fields without rewriting the source railway tag itself.
+    category="|".join([kind or "lifecycle", *flags])
     if kind in ("station","halt"):
         return "station-area:"+category
     if kind not in rail+states and not flags:
