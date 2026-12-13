@@ -120,6 +120,10 @@ jobs:
         run: node tests/station_identity_parity.cjs
       - name: Reference topology contract and encoding baseline
         run: node tests/topology_contract.cjs
+      - name: Selected anchor and station association fixture contracts
+        run: |
+          node tests/selected_anchor.cjs
+          PYTHONPATH=scripts python tests/station_association_test.py -v
       - name: Compare deployed app, every tile and summary with exact release
         run: python scripts/verify_deployed_tiles.py --revision "$ATLAS_RELEASE" --wait-seconds 600
       - name: Run deployed browser regression

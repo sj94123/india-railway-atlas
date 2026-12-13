@@ -399,6 +399,59 @@ const station=(p,ref)=>({id:p[0],osm_type:'node',lat:p[1],lon:p[2],tags:{railway
  await failedSelection({remote:'pending',action:'project-cancel'});
  console.log('PASS actual v2 UI missing tile, dead end, ambiguous station, pending clear/reset/new click, project failure/cancellation (synthetic fixture)');
 
+
+ // Actual provisional choice UI, synthetic data; touch emulation is not Safari.
+ for(const mobile of [false,true]){
+  const page=await browser.newPage(mobile?{viewport:{width:390,height:844},isMobile:true,hasTouch:true}:{viewport:{width:1280,height:900}});
+  const pageErrors=[];page.on('pageerror',e=>pageErrors.push(e.message));
+  const rail=way(501,[[5011,22.70,75.85],[5012,22.70,75.86]],{name:'Fixture main'});
+  const parallel=way(502,[[5021,22.7001,75.85],[5022,22.7001,75.86]],{name:'Fixture parallel'});
+  const ss=[station([6011,22.70005,75.851],'AAA'),station([6012,22.70005,75.859],'BBB')];
+  const rr=[rail,parallel];
+  try{
+   await page.route('**/data/**',r=>{
+    const f=new URL(r.request().url()).pathname.split('/').pop();
+    const data=f==='manifest.json'?{topologySchemaVersion:2,fixture:true,prototype:true,generated:'2026-01-01',stations:ss.length,cells:['22_75']}:f==='stations.json'?ss:f==='overview.json'?rr.map(w=>({...w,geometry:w.geometry.map(q=>[q.lat,q.lon])})):f==='22_75.json'?rr:null;
+    return data===null?r.abort():r.fulfill({contentType:'application/json',body:JSON.stringify(data)});
+   });
+   await page.goto(process.env.ATLAS_URL,{waitUntil:'domcontentloaded'});
+   await page.waitForFunction(()=>document.querySelector('#mapstatus').textContent.includes('All India'));
+   if(mobile)await page.locator('#toggle').tap();
+   await page.locator('#routeFrom').fill('AAA');await page.locator('#routeTo').fill('BBB');
+   await page.locator('#routeForm button.primary').click();
+   const selects=page.locator('#routeChoices select'),confirm=page.getByRole('button',{name:'Trace selected tracks'});
+   await confirm.waitFor();assert.equal(await selects.count(),2);
+   assert.equal(await selects.nth(0).inputValue(),'');assert.equal(await selects.nth(1).inputValue(),'');assert.equal(await confirm.isDisabled(),true);
+   assert.equal(await page.evaluate(()=>routeLayer.getLayers().length),0);
+   const choose=async(i,id)=>{const value=await selects.nth(i).locator('option').filter({hasText:id}).getAttribute('value');await selects.nth(i).selectOption(value)};
+   await choose(0,'501:0:0');assert.equal(await confirm.isDisabled(),true);
+   if(mobile){
+    await page.getByRole('button',{name:'Inspect selected track on map'}).nth(0).tap();
+    assert.equal(await page.locator('#panel').isVisible(),false);
+    assert.equal(await page.evaluate(()=>anchorPreview.getLayers().length),2);
+    await page.locator('#toggle').tap();assert.equal(await page.locator('#panel').isVisible(),true);
+    assert.notEqual(await selects.nth(0).inputValue(),'');
+    assert.equal(await page.evaluate(()=>document.activeElement===document.querySelector('#routeChoices select')),true);
+   }
+   await choose(1,'502:0:0');assert.equal(await confirm.isEnabled(),true);
+   await confirm.click();
+   await page.waitForFunction(()=>document.querySelector('#routeStatus').textContent.includes('No connected mapped node-ID path'));
+   await confirm.waitFor();assert.equal(await confirm.isDisabled(),true);assert.equal(await page.evaluate(()=>routeLayer.getLayers().length),0);
+   await choose(0,'501:0:0');await choose(1,'501:0:0');await confirm.click();
+   await page.waitForFunction(()=>document.querySelector('#routeStatus').textContent.includes('km mapped path'));
+   assert.match(await page.locator('#routeStatus').textContent(),/provisional/i);
+   await page.locator('.leaflet-popup-content').filter({hasText:'Connected node-ID mapped railway'}).waitFor();
+   if(mobile)await page.locator('#toggle').tap();
+   await page.locator('#routeTo').fill('BB');
+   assert.equal(await page.evaluate(()=>routeLayer.getLayers().length),0);
+   assert.equal(await page.locator('.leaflet-popup-content').filter({hasText:'Connected node-ID mapped railway'}).count(),0);
+   assert.equal(await selects.count(),0);
+   assert.match(await page.locator('#routeStatus').textContent(),/Enter two exact station/);
+   assert.deepEqual(pageErrors,[]);
+  }finally{await page.close()}
+ }
+ console.log('PASS actual provisional track choice UI: no default, two endpoints, disconnected retry, selected route, stale popup and simulated-touch inspect/return');
+
   assert.deepEqual(errors,[]);
   console.log('PASS actual v2 UI route, clicked-edge section, individual segment, existing corridor reference, node/gauge/lifecycle/network/ambiguity, endpoint completeness and bounded corridor loading fixtures (synthetic data, not production)');
  }finally{await browser.close();}
