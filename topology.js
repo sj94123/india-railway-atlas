@@ -123,6 +123,35 @@ function projection(s,e){
  const p={lat:e.p.lat+t*(e.q.lat-e.p.lat),lon:e.p.lon+t*(e.q.lon-e.p.lon)};
  return {e,t,p,d:metres(s,p),node:t===0?e.u:t===1?e.v:null};
 }
+// Conservative local station group proof: same source way or explicit
+// crossover connections, shared node IDs, one explicit gauge and grade.
+function localGroup(graph,s,close,sg){
+ const all=close.map(c=>c.e),same=all[0].gs;
+ if(same.length!==1||sg.length&&!sg.includes(same[0]))return null;
+ const grade=e=>JSON.stringify([!!positive(e.w.tags.bridge),!!positive(e.w.tags.tunnel),String(e.w.tags.layer||'0')]);
+ const scope=networkScope(all[0].w.tags).scope,g=grade(all[0]);
+ const allowed=e=>e.gs.length===1&&e.gs[0]===same[0]&&grade(e)===g&&networkScope(e.w.tags).scope===scope&&metres(s,e.p)<=500&&metres(s,e.q)<=500;
+ if(!all.every(allowed))return null;
+ const ways=new Set(all.map(e=>e.w.id)),target=new Set(all.map(e=>e.id));
+ const seen=new Map([[all[0].id,{e:all[0],d:all[0].d}]]),pending=[all[0].id],proof=new Set();
+ // Bound proof path length and neighborhood; unknown gauge is not proof.
+ while(pending.length){
+  pending.sort((a,b)=>seen.get(b).d-seen.get(a).d);
+  const id=pending.pop(),{e,d}=seen.get(id);
+  if(proof.has(id)||d>1000)continue;
+  proof.add(id);
+  if(proof.size>128)return null;
+  if([...target].every(k=>proof.has(k)))return {sg:[same[0]],nodes:[...new Set([...proof].flatMap(k=>{const x=seen.get(k).e;return [x.u,x.v]}))]};
+  for(const n of [e.u,e.v])for(const x of graph.adj.get(n)||[]){
+   if(x.id===id||!allowed(x)||(!ways.has(x.w.id)&&x.w.tags.service!=='crossover'))continue;
+   if(x.w.id!==e.w.id&&x.w.tags.service!=='crossover'&&e.w.tags.service!=='crossover')continue;
+   const nd=d+x.d;
+   if(nd>1000||nd>=(seen.get(x.id)?.d??Infinity))continue;
+   seen.set(x.id,{e:x,d:nd});pending.push(x.id);
+  }
+ }
+ return null;
+}
 function attachment(graph,s){
  if(networkScope(s.tags).blocked)return {status:'attachment-network-blocked'};
  if(!Number.isFinite(s.lat)||!Number.isFinite(s.lon))return {status:'attachment-missing'};
@@ -139,7 +168,11 @@ function attachment(graph,s){
  const best=near[0],close=near.filter(c=>c.d<=best.d+25);
  // Collapse only exact shared-node projections, not nearby parallel alignments.
  const candidates=new Map(close.map(c=>[c.node?'node:'+c.node:'edge:'+c.e.id,c]));
- if(candidates.size!==1)return {status:'attachment-ambiguous',candidates:[...candidates.values()],sg};
+ if(candidates.size!==1){
+  const group=localGroup(graph,s,close,sg);
+  if(!group)return {status:'attachment-ambiguous',candidates:[...candidates.values()],sg};
+  return {status:'ok',anchors:[...candidates.values()].map(c=>({...c,mode:'provisional local station track group'})),sg:group.sg,proofNodes:group.nodes};
+ }
  return {...best,status:'ok',sg,mode:'provisional projected station'};
 }
 function route(rows,a,b){
@@ -152,14 +185,18 @@ function routeGraph(graph,a,b){
  const {nodes,adj}=graph;
  const start='@start',end='@end';
  const link=(u,to,d,e)=>{if(!adj.has(u))adj.set(u,[]);adj.get(u).push({to,d,gs:e?.gs||[],w:e?.w,connector:!e});};
- const attach=(c,k,from)=>{
-  nodes.set(k,c.p);
-  if(c.node){if(from)link(k,c.node,0);else link(c.node,k,0);return;}
-  if(from){link(k,c.e.u,c.t*c.e.d,c.e);link(k,c.e.v,(1-c.t)*c.e.d,c.e);}
-  else{link(c.e.u,k,c.t*c.e.d,c.e);link(c.e.v,k,(1-c.t)*c.e.d,c.e);}
- };
- attach(ac,start,true);attach(bc,end,false);
- if(!ac.node&&!bc.node&&ac.e.id===bc.e.id)link(start,end,Math.abs(ac.t-bc.t)*ac.e.d,ac.e);
+ const choices=c=>c.anchors||[c],anchors=new Map();
+ const attach=(c,k,from)=>choices(c).map((x,i)=>{
+  const v=k+':'+i;nodes.set(v,x.p);anchors.set(v,x);
+  if(from)link(k,v,0);else link(v,k,0);
+  if(x.node){if(from)link(v,x.node,0);else link(x.node,v,0);}
+  else if(from){link(v,x.e.u,x.t*x.e.d,x.e);link(v,x.e.v,(1-x.t)*x.e.d,x.e);}
+  else{link(x.e.u,v,x.t*x.e.d,x.e);link(x.e.v,v,(1-x.t)*x.e.d,x.e);}
+  return [v,x];
+ });
+ const starts=attach(ac,start,true),ends=attach(bc,end,false);
+ for(const [u,x] of starts)for(const [v,y] of ends)
+  if(!x.node&&!y.node&&x.e.id===y.e.id)link(u,v,Math.abs(x.t-y.t)*x.e.d,x.e);
  const heap=[],best=new Map(),prev=new Map(),states=new Map(),stateKey=(n,g)=>JSON.stringify([n,g]);
  function push(x){let i=heap.length;heap.push(x);while(i){const j=(i-1)>>1;if(heap[j].d<=x.d)break;heap[i]=heap[j];i=j;}heap[i]=x;}
  function pop(){const top=heap[0],x=heap.pop();if(heap.length){let i=0;while(i*2+1<heap.length){let j=i*2+1;if(j+1<heap.length&&heap[j+1].d<heap[j].d)j++;if(heap[j].d>=x.d)break;heap[i]=heap[j];i=j;}heap[i]=x;}return top;}
@@ -175,11 +212,14 @@ function routeGraph(graph,a,b){
   }
  }
  if(!final||final.d<=0)return {status:'no-path'};
- const points=[],ways=[],usedNodes=new Set();let unknown=false,k=final.k;
- for(const c of [ac,bc])if(c.e){usedNodes.add(c.e.u);usedNodes.add(c.e.v);}
- while(k){const s=states.get(k),p=nodes.get(s.n);points.push([p.lat,p.lon]);usedNodes.add(s.n);const step=prev.get(k);if(!step)break;if(!step.e.connector){ways.push(step.e.w);if(!step.e.gs.length)unknown=true;}k=step.prior;}
- points.reverse();ways.reverse();
- return {status:'ok',points:points.filter((p,i)=>!i||p[0]!==points[i-1][0]||p[1]!==points[i-1][1]),km:final.d/1000,ways,gradeTransitions:usedTransitions(graph,usedNodes),incidenceNodes:incidenceNodes(graph,usedNodes),gauge:final.g,unknownGauge:unknown,unknownNetwork:ways.some(w=>networkScope(w.tags).scope==='unknown')||[a,b].some(s=>networkScope(s.tags).scope==='unknown'),attachments:[ac,bc].map(c=>({mode:c.mode,metres:c.d}))};
+ const points=[],ways=[],usedNodes=new Set(),selected=[];let unknown=false,k=final.k;
+ for(const c of [ac,bc]){
+  for(const n of c.proofNodes||[])usedNodes.add(n);
+  for(const x of choices(c))if(x.e){usedNodes.add(x.e.u);usedNodes.add(x.e.v);}
+ }
+ while(k){const s=states.get(k),p=nodes.get(s.n);if(p)points.push([p.lat,p.lon]);if(anchors.has(s.n))selected.push(anchors.get(s.n));usedNodes.add(s.n);const step=prev.get(k);if(!step)break;if(!step.e.connector){ways.push(step.e.w);if(!step.e.gs.length)unknown=true;}k=step.prior;}
+ points.reverse();ways.reverse();selected.reverse();
+ return {status:'ok',points:points.filter((p,i)=>!i||p[0]!==points[i-1][0]||p[1]!==points[i-1][1]),km:final.d/1000,ways,gradeTransitions:usedTransitions(graph,usedNodes),incidenceNodes:incidenceNodes(graph,usedNodes),gauge:final.g,unknownGauge:unknown,unknownNetwork:ways.some(w=>networkScope(w.tags).scope==='unknown')||[a,b].some(s=>networkScope(s.tags).scope==='unknown'),attachments:selected.map(c=>({mode:c.mode,metres:c.d}))};
 }
 // Full-run bbox indexing includes floor(lat),floor(lon) for every incident
 // run. Also load any indexed lower-side neighbors at integer boundaries.
@@ -283,7 +323,7 @@ function sectionGraph(graph,stations,clicked,point){
   if(!Number.isFinite(s.lat)||!Number.isFinite(s.lon)||networkScope(s.tags).blocked||metres(s,tap.p)>budget+500)continue;
   const c=attachment(graph,s);
   for(const g of c.sg||gauges(s.tags?.gauge))known.add(g);
-  if(c.status==='ok'){if(!terminal(s,c,false,c.sg))return {status:'station-inside-clicked-edge'};}
+  if(c.status==='ok'){for(const x of c.anchors||[c])if(!terminal(s,{...x,proofNodes:c.proofNodes},false,c.sg))return {status:'station-inside-clicked-edge'};}
   else if(c.status==='attachment-ambiguous'){
    for(const candidate of c.candidates)if(!terminal(s,candidate,true,c.sg))return {status:'attachment-ambiguous'};
   }else if(c.status==='attachment-conflict'){
@@ -319,7 +359,7 @@ function sectionGraph(graph,stations,clicked,point){
   ns.reverse();es.reverse();
   const points=ns.map(n=>graph.nodes.get(n));
   if(nearest.e){es.push(nearest.e);points.push(nearest.c.p);}
-  return {status:'ok',s:nearest.s,ns,es,points,d:nearest.d,mode:nearest.c.mode||'provisional projected station'};
+  return {status:'ok',s:nearest.s,ns,es,points,d:nearest.d,proofNodes:nearest.c.proofNodes||[],mode:nearest.c.mode||'provisional projected station'};
  }
  const choices=edge.gs.length?edge.gs:known.size?[...known]:[null],results=[];let failure='dead-end';
  for(const g of choices){
@@ -328,7 +368,7 @@ function sectionGraph(graph,stations,clicked,point){
   const ns=new Set(left.ns),es=new Set(left.es.map(e=>e.id));
   if(String(left.s.id)===String(right.s.id)||right.ns.some(n=>ns.has(n))||right.es.some(e=>es.has(e.id))){failure='overlapping-approaches';continue;}
   const used=[...left.es,edge,...right.es],points=[...left.points.slice().reverse(),...right.points].map(p=>[p.lat,p.lon]);
-  results.push({status:'ok',a:left.s,b:right.s,points,km:(left.d+edge.d+right.d)/1000,edgeId:edge.id,gradeTransitions:usedTransitions(graph,used.flatMap(e=>[e.u,e.v])),incidenceNodes:incidenceNodes(graph,used.flatMap(e=>[e.u,e.v])),gauge:g,unknownGauge:used.some(e=>!e.gs.length),unknownNetwork:used.some(e=>networkScope(e.w.tags).scope==='unknown')||[left.s,right.s].some(s=>networkScope(s.tags).scope==='unknown'),attachments:[left.mode,right.mode],signature:JSON.stringify([String(left.s.id),String(right.s.id),points,used.map(e=>e.id)])});
+  results.push({status:'ok',a:left.s,b:right.s,points,km:(left.d+edge.d+right.d)/1000,edgeId:edge.id,gradeTransitions:usedTransitions(graph,used.flatMap(e=>[e.u,e.v])),incidenceNodes:incidenceNodes(graph,[...used.flatMap(e=>[e.u,e.v]),...left.proofNodes,...right.proofNodes]),gauge:g,unknownGauge:used.some(e=>!e.gs.length),unknownNetwork:used.some(e=>networkScope(e.w.tags).scope==='unknown')||[left.s,right.s].some(s=>networkScope(s.tags).scope==='unknown'),attachments:[left.mode,right.mode],signature:JSON.stringify([String(left.s.id),String(right.s.id),points,used.map(e=>e.id)])});
  }
  if(!results.length)return {status:failure};
  results.sort((a,b)=>a.km-b.km);

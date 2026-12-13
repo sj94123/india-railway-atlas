@@ -182,6 +182,27 @@ const station=(p,ref)=>({id:p[0],osm_type:'node',lat:p[1],lon:p[2],tags:{railway
   assert.equal(incidence.projectedCap.result.detail,'grade-incidence-incomplete');
   assert.equal(incidence.projectedCancel.result.status,'cancelled');
   console.log('PASS bounded path incidence: delayed and unseen conflicts, valid paths, cap, missing cell, cancellation, section boundary and projected approach');
+  const group=await p.evaluate(()=>{
+ const make=(id,pts,tags={})=>({id,run:0,tags:{railway:'rail',gauge:'1676',network:'IR',...tags},geometry:pts.map((p,i)=>({nodeId:String(p[0]),lat:p[1],lon:p[2],vertexIndex:i}))});
+ const st=(p,id=p[0])=>({id:String(id),osm_type:typeof id==='number'?'node':'way',lat:p[1],lon:p[2],tags:{network:'IR',gauge:'1676'}});
+ const a=[1,22.7,75.850],b=[2,22.7,75.852],c=[3,22.70012,75.850],d=[4,22.70012,75.852],z=[5,22.70012,75.862],west=[6,22.7,75.84];
+ const A=st([0,22.70006,75.851],'area'),Z=st(z),W=st(west);
+ const one=make(1,[a,b]),two=make(2,[c,d]),cross=make(3,[b,d],{service:'crossover'}),east=make(4,[d,z]),w=make(5,[west,a]);
+ const rows=[one,two,cross,east,w],route=(xs,from=A,to=Z)=>AtlasTopology.route(xs,from,to);
+ return {positive:route(rows),reverse:route(rows,Z,A),opposing:route(rows,A,W),disconnected:route([one,two,east,w]),junction:route([one,two,make(3,[b,d]),east,w]),badGauge:route([one,two,make(3,[b,d],{service:'crossover',gauge:'1000'}),east,w]),unknown:route([one,two,make(3,[b,d],{service:'crossover',gauge:''}),east,w]),stacked:route([one,make(2,[c,d],{bridge:'yes',layer:'1'}),cross,east,w]),distant:route([one,two,make(3,[b,[9,22.71,75.852],d],{service:'crossover'}),east,w]),direct:route(rows,st(a),Z),section:AtlasTopology.section(rows,[A,Z],east,{lat:22.70012,lon:75.857}),rejected:AtlasTopology.section([one,two,east,w],[A,Z],east,{lat:22.70012,lon:75.857})};
+});
+  for(const k of ['positive','reverse','opposing','direct','section'])assert.equal(group[k].status,'ok',k);
+  for(const k of ['disconnected','junction','badGauge','unknown','stacked','distant'])assert.equal(group[k].status,'attachment-ambiguous',k);
+  assert.notEqual(group.rejected.status,'ok');
+  assert.equal(group.positive.attachments[0].mode,'provisional local station track group');
+  assert.equal(group.reverse.attachments[1].mode,'provisional local station track group');
+  assert.equal(group.direct.attachments[0].mode,'shared station node');
+  assert.equal(group.section.edgeId,'4:0:0');
+  assert.ok(group.positive.points.every(p=>Math.abs(p[0]-22.70012)<1e-10));
+  assert.ok(group.opposing.points.every(p=>Math.abs(p[0]-22.7)<1e-10));
+  assert.ok(group.positive.incidenceNodes.some(p=>p.nodeId==='2'));
+  assert.ok(Math.abs(group.positive.km-group.reverse.km)<1e-9);
+  console.log('PASS bounded local station track group, opposing directed anchors, rejection and clicked section');
   const expanded=await p.evaluate(async({main,stations})=>{
    const keys=['22_75',...Array.from({length:8},(_,i)=>'22_'+(76+i))];let calls=[];
    const r=await AtlasTopology.loadRoute({cells:keys},...stations,async k=>{calls.push(k);return k==='22_75'?[main[0]]:k==='22_83'?main.slice(1):[]});
