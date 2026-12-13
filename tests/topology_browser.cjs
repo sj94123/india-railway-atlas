@@ -43,6 +43,49 @@ const station=(p,ref)=>({id:p[0],osm_type:'node',lat:p[1],lon:p[2],tags:{railway
   assert.deepEqual(result.duplicate,path);for(const k of ['disconnected','badGauge','siding','lifecycle','split'])assert.equal(result[k],'no-path',k);
   assert.equal(result.ambiguous,'attachment-ambiguous');assert.ok(result.mixed&&result.conflict);
   assert.deepEqual(Object.values(result.networkCases),['no-path','no-path','no-path','ok']);assert.equal(result.unknownNetwork,true);
+  // Six complete real OSM way runs from #51 artifact 16661993277, Dec 11 2026
+  // Geofabrik India. OSM contributors, ODbL (https://www.openstreetmap.org/copyright).
+  // ZIP SHA256 d5b535ab407cf4bba4a3a019de55c0573525b5ae7a549b33933fd25aafd09455.
+  // Binding SHA256 64da1bd9c394c1ac14f938ef4d91860a926fff35d314578d8a313cfd650bf61b.
+  // All run=0; vertex indices restored from order. Synthetic test anchors
+  // on real vertices are not actual station records.
+  const gradeExcerpt=[[82624610,{"name":"Mumbai - Delhi Railway","railway":"rail","gauge":"1676","electrified":"contact_line","voltage":"25000","frequency":"50","maxspeed":"130","usage":"main","tunnel":"yes","layer":"-1"},[["1149274188",20.410807,72.913499],["1519091071",20.401256,72.912244],["6960351422",20.383298,72.90993],["11815136854",20.379315,72.909417],["11815158180",20.377898,72.909231],["11815158183",20.37763,72.909194],["12137904333",20.372724,72.908571],["6960351426",20.369154,72.908118],["5566618658",20.367043,72.907853],["11815136867",20.366911,72.907839],["11815136860",20.363759,72.907427]]],[99363006,{"name":"Mumbai - Delhi Railway","railway":"rail","gauge":"1676","electrified":"contact_line","voltage":"25000","frequency":"50","maxspeed":"130","usage":"main","bridge":"yes","layer":"1"},[["1149274314",20.410973,72.913521],["1149274188",20.410807,72.913499]]],[277886224,{"railway":"rail","gauge":"1676","electrified":"contact_line","voltage":"25000","frequency":"50","usage":"main","tunnel":"yes","layer":"-1"},[["2823303649",28.653735,77.32002],["2823303643",28.653219,77.319378]]],[662315643,{"railway":"rail","gauge":"1676","electrified":"contact_line","voltage":"25000","frequency":"50","usage":"main","bridge":"yes","layer":"1"},[["6200574413",28.652934,77.319052],["2823303642",28.653041,77.31916],["7476804617",28.653132,77.319266],["2823303643",28.653219,77.319378]]],[1326221652,{"name":"Bhairabi Sairang Railway Link","railway":"rail","gauge":"1676","electrified":"construction","usage":"main","tunnel":"yes","layer":"-1"},[["3011847830",24.187469,92.539707],["12270681433",24.18833,92.539847],["12270681432",24.188756,92.539931],["12270681434",24.189165,92.540035]]],[1326221653,{"name":"Bhairabi Sairang Railway Link","railway":"rail","gauge":"1676","electrified":"construction","usage":"main","bridge":"yes","layer":"1"},[["12270681434",24.189165,92.540035],["12442401963",24.189357,92.540079]]]];
+  const gradeCases=await p.evaluate(args=>(({gradeExcerpt,main,a,b,c,d,stations},AtlasTopology)=>{
+ const make=(id,points,tags={},run=0)=>({id,run,tags:{railway:'rail',gauge:'1676',...tags},geometry:points.map((q,i)=>({nodeId:String(q[0]),lat:q[1],lon:q[2],vertexIndex:run+i}))});
+ const anchor=p=>({id:p.nodeId,osm_type:'node',lat:p.lat,lon:p.lon,tags:{network:'IR',gauge:'1676'}});
+ const real=[];
+ for(let i=0;i<gradeExcerpt.length;i+=2){
+  const [x,y]=gradeExcerpt.slice(i,i+2).map(([id,tags,pts])=>make(id,pts,tags));
+  const xa=[x.geometry[0],x.geometry.at(-1)].find(p=>!y.geometry.some(q=>q.nodeId===p.nodeId));
+  const ya=[y.geometry[0],y.geometry.at(-1)].find(p=>!x.geometry.some(q=>q.nodeId===p.nodeId));
+  const r=AtlasTopology.route([x,y],anchor(xa),anchor(ya));
+  real.push({status:r.status,ways:[...new Set((r.ways||[]).map(w=>w.id))],conflicts:r.gradeConflicts,km:r.km});
+ }
+ const bridge=make(201,[a,b],{bridge:'yes',layer:'1'}),tunnel=make(202,[b,c],{tunnel:'yes',layer:'-1'});
+ const crossing=make(203,[[901,22.69,75.86],b,c],{tunnel:'yes',layer:'-1'});
+ const extra=make(204,[b,[903,22.69,75.86]]);
+ const contradictory=make(205,[b,c],{bridge:'yes',tunnel:'yes'});
+ const unrelated=make(206,[[910,23.1,76.2],[911,23.1,76.21]],{bridge:'yes',tunnel:'yes'});
+ const positive=AtlasTopology.route([bridge,tunnel,main[2]],...stations);
+ const interior=AtlasTopology.route([bridge,crossing,main[2]],...stations);
+ const multi=AtlasTopology.route([bridge,tunnel,extra,main[2]],...stations);
+ const bad=AtlasTopology.route([bridge,contradictory,main[2]],...stations);
+ const clean=AtlasTopology.route([...main,unrelated],...stations);
+ const section=AtlasTopology.section([bridge,tunnel,main[2]],stations,bridge,{lat:22.7,lon:75.855});
+ return {real,positive,interior,multi,bad,clean,section};
+})(args,AtlasTopology),{gradeExcerpt,main,a,b,c,d,stations});
+  for(const [i,r] of gradeCases.real.entries()){
+   assert.equal(r.status,'ok');
+   assert.deepEqual(r.ways.sort((a,b)=>a-b),gradeExcerpt.slice(i*2,i*2+2).map(x=>x[0]).sort((a,b)=>a-b));
+   assert.deepEqual(r.conflicts,{nodes:[],ways:[],edges:[]});
+  }
+  assert.equal(gradeCases.positive.status,'ok');
+  for(const k of ['interior','multi','bad'])assert.notEqual(gradeCases[k].status,'ok',k);
+  for(const k of ['interior','multi'])assert.ok(gradeCases[k].gradeConflicts.nodes.includes(String(b[0])));
+  assert.ok(gradeCases.bad.gradeConflicts.ways.includes('205:0'));
+  assert.equal(gradeCases.clean.status,'ok');assert.ok(gradeCases.clean.gradeConflicts.edges.includes('206:0:0'));
+  assert.equal(gradeCases.section.status,'ok');assert.equal(gradeCases.section.edgeId,'201:0:0');
+  console.log('PASS grade transitions (six provenance-bound real runs; synthetic anchors), conflict isolation and clicked-edge section');
   const expanded=await p.evaluate(async({main,stations})=>{
    const keys=['22_75',...Array.from({length:8},(_,i)=>'22_'+(76+i))];let calls=[];
    const r=await AtlasTopology.loadRoute({cells:keys},...stations,async k=>{calls.push(k);return k==='22_75'?[main[0]]:k==='22_83'?main.slice(1):[]});

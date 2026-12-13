@@ -39,7 +39,8 @@ function unique(rows){
  return [...seen.values()].map(x=>x.w);
 }
 function build(rows){
- const nodes=new Map(),adj=new Map(),segments=[],grade=new Map();
+ const nodes=new Map(),adj=new Map(),segments=[],grade=new Map(),badWays=new Set(),badNodes=new Set(),badEdges=[];
+ const operational=[];
  const link=(u,e)=>{if(!adj.has(u))adj.set(u,[]);adj.get(u).push(e);};
  for(const w of unique(rows)){
   const g=w.geometry,t=w.tags||{};
@@ -49,18 +50,47 @@ function build(rows){
    nodes.set(p.nodeId,p);
   }
   if(!eligible(t))continue;
+  operational.push(w);
+  const bridge=positive(t.bridge),tunnel=positive(t.tunnel);
+  if(bridge&&tunnel){badWays.add(key(w));continue;}
+  const kind=bridge?'bridge':tunnel?'tunnel':null;
+  if(!kind)continue;
   for(const p of g){
-   const kind=positive(t.bridge)?'bridge':positive(t.tunnel)?'tunnel':null;
-   if(positive(t.bridge)&&positive(t.tunnel))throw Error('Conflicting grade tags on '+key(w));
-   if(kind){const old=grade.get(p.nodeId);if(old&&(old.kind!==kind||(old.layer&&t.layer&&old.layer!==t.layer)))throw Error('Conflicting grade evidence at node '+p.nodeId);grade.set(p.nodeId,{kind,layer:t.layer||old?.layer});}
+   const old=grade.get(p.nodeId);
+   if(old&&(old.kind!==kind||(old.layer&&t.layer&&old.layer!==t.layer)))badNodes.add(p.nodeId);
+   if(!old)grade.set(p.nodeId,{kind,layer:t.layer});
+   else if(!old.layer&&t.layer)old.layer=t.layer;
   }
+ }
+ // Exact shared terminal vertex, two distinct ways, two incidences, compatible
+ // gauge: sequential grade change rather than a conflicting interior crossing.
+ // Count every operational way (even ungraded or contradictory) at the node.
+ if(badNodes.size){
+  const incidents=new Map();
+  for(const w of operational)for(const [i,p] of w.geometry.entries()){
+   if(!badNodes.has(p.nodeId))continue;
+   if(!incidents.has(p.nodeId))incidents.set(p.nodeId,[]);
+   incidents.get(p.nodeId).push({w,terminal:i===0||i===w.geometry.length-1});
+  }
+  for(const n of badNodes){
+   const xs=incidents.get(n)||[];
+   if(xs.length!==2||!xs.every(x=>x.terminal&&!badWays.has(key(x.w)))||xs[0].w.id===xs[1].w.id)continue;
+   const a=gauges(xs[0].w.tags.gauge),b=gauges(xs[1].w.tags.gauge);
+   if(a.length&&b.length&&!a.some(g=>b.includes(g)))continue;
+   badNodes.delete(n);
+  }
+ }
+ for(const w of operational){
+  const g=w.geometry,t=w.tags||{};
   for(let i=1;i<g.length;i++){
    const p=g[i-1],q=g[i],u=p.nodeId,v=q.nodeId;if(u===v)continue;
-   const e={id:key(w)+':'+(i-1),w,p,q,u,v,d:metres(p,q),gs:gauges(t.gauge)};
+   const id=key(w)+':'+(i-1);
+   if(badWays.has(key(w))||badNodes.has(u)||badNodes.has(v)){badEdges.push(id);continue;}
+   const e={id,w,p,q,u,v,d:metres(p,q),gs:gauges(t.gauge)};
    segments.push(e);link(u,{...e,to:v});link(v,{...e,to:u});
   }
  }
- return {nodes,adj,segments};
+ return {nodes,adj,segments,gradeConflicts:{nodes:[...badNodes].sort(),ways:[...badWays].sort(),edges:badEdges.sort()}};
 }
 function projection(s,e){
  const c=Math.cos(s.lat*Math.PI/180),x=(e.q.lon-e.p.lon)*c,y=e.q.lat-e.p.lat;
@@ -88,7 +118,11 @@ function attachment(graph,s){
  return {...best,status:'ok',sg,mode:'provisional projected station'};
 }
 function route(rows,a,b){
- const graph=build(rows),ac=attachment(graph,a),bc=attachment(graph,b);
+ const graph=build(rows);
+ return {...routeGraph(graph,a,b),gradeConflicts:graph.gradeConflicts};
+}
+function routeGraph(graph,a,b){
+ const ac=attachment(graph,a),bc=attachment(graph,b);
  if(ac.status!=='ok'||bc.status!=='ok')return {status:ac.status!=='ok'?ac.status:bc.status};
  const {nodes,adj}=graph;
  const start='@start',end='@end';
@@ -165,7 +199,11 @@ async function loadRoute(manifest,a,b,fetchTile,{limit=48,active=()=>true}={}){
 /* A section must contain exactly the clicked run edge. Search both sides with
  * that edge removed and one fixed gauge, then reject intersecting approaches. */
 function section(rows,stations,clicked,point){
- const graph=build(rows),taps=graph.segments.filter(e=>key(e.w)===key(clicked)).map(e=>projection(point,e)).sort((a,b)=>a.d-b.d);
+ const graph=build(rows);
+ return {...sectionGraph(graph,stations,clicked,point),gradeConflicts:graph.gradeConflicts};
+}
+function sectionGraph(graph,stations,clicked,point){
+ const taps=graph.segments.filter(e=>key(e.w)===key(clicked)).map(e=>projection(point,e)).sort((a,b)=>a.d-b.d);
  if(!taps.length||taps[0].d>100)return {status:'clicked-edge-unavailable'};
  const tap=taps[0],edge=tap.e,budget=35000;
  if(taps[1]&&taps[1].d<=tap.d+1)return {status:'clicked-edge-ambiguous'};
