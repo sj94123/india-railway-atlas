@@ -101,13 +101,27 @@ const station=(p,ref)=>({id:p[0],osm_type:'node',lat:p[1],lon:p[2],tags:{railway
   return {result,calls};
  };
  const negative=await run([bridge,tunnel,extra]),positive=await run([bridge,tunnel]),bounded=await run([bridge,tunnel],{limit:8}),missing=await run([bridge,tunnel],{},['24_75']),cancelled=await run([bridge,tunnel],{cancel:true});
+ const ungraded=make(2,[b,c]),hiddenTunnel=make(3,[b,d],{tunnel:'yes',layer:'-1'});
+ const unseen=await run([bridge,ungraded,hiddenTunnel]),plain=await run([make(1,[a,b]),ungraded]),plainCap=await run([make(1,[a,b]),ungraded],{limit:8});
  const x=[11,22.99,75.99],y=[12,23,76],z=[13,23.01,75.99],q=[14,23.02,76.01];
  const l=make(11,[x,y],{bridge:'yes',layer:'1'}),r=make(12,[y,z],{tunnel:'yes',layer:'-1'}),e=make(13,[y,q]);
  const point={lat:22.995,lon:75.995},tiles=index([l,r]),badTiles=index([l,r,e]);
  const section=await AtlasTopology.loadSection({cells:Object.keys(tiles)},[station(x),station(z)],l,point,async k=>tiles[k]);
  const badSection=await AtlasTopology.loadSection({cells:Object.keys(badTiles)},[station(x),station(z)],l,point,async k=>badTiles[k]);
  const missingSection=await AtlasTopology.loadSection({cells:Object.keys(tiles).filter(k=>k!=='23_76')},[station(x),station(z)],l,point,async k=>tiles[k]);
- return {negative,positive,bounded,missing,cancelled,section,badSection,missingSection};
+ // A projected approach uses only a short portion of a long edge, but
+ // conflict at its distant endpoint still invalidates the whole edge.
+ const start=[21,20.1,70.1],join=[22,20.1,70.11],far=[23,24.1,75.1];
+ const click=make(21,[start,join]),long=make(22,[join,far],{bridge:'yes',layer:'1'});
+ const third=make(23,[far,[24,24.2,75.2]],{tunnel:'yes',layer:'-1'}),fourth=make(24,[far,[25,24.2,75.0]]);
+ const projected={id:'osm-way-999',osm_type:'way',lat:20.108,lon:70.11998,tags:{network:'IR',gauge:'1676'}};
+ const sectionPoint={lat:20.1,lon:70.105};
+ const runSection=async(rows,options={})=>{const ts=index(rows),calls=[];let active=true;
+  const result=await AtlasTopology.loadSection({cells:Object.keys(ts)},[station(start),projected],click,sectionPoint,async k=>{calls.push(k);if(options.cancel&&k==='24_75')active=false;return ts[k];},{limit:options.limit??48,active:()=>active});
+  return {result,calls};
+ };
+ const projectedGood=await runSection([click,long]),projectedBad=await runSection([click,long,third,fourth]),projectedCap=await runSection([click,long],{limit:1}),projectedCancel=await runSection([click,long],{cancel:true});
+ return {negative,positive,bounded,missing,cancelled,section,badSection,missingSection,unseen,plain,plainCap,projectedGood,projectedBad,projectedCap,projectedCancel};
 });
   assert.notEqual(incidence.negative.result.status,'ok');
   assert.ok(incidence.negative.calls.includes('24_75'));
@@ -127,7 +141,22 @@ const station=(p,ref)=>({id:p[0],osm_type:'node',lat:p[1],lon:p[2],tags:{railway
   assert.ok(incidence.badSection.gradeConflicts.nodes.includes('12'));
   assert.equal(incidence.missingSection.status,'incomplete');
   assert.equal(incidence.missingSection.detail,'grade-incidence-incomplete');
-  console.log('PASS bounded grade incidence: delayed third way, complete two-way, cap, missing cell, cancellation and section boundary');
+  assert.notEqual(incidence.unseen.result.status,'ok');
+  assert.ok(incidence.unseen.calls.includes('24_75'));
+  assert.ok(incidence.unseen.result.gradeConflicts.nodes.includes('2'));
+  assert.equal(incidence.plain.result.status,'ok');
+  assert.ok(incidence.plain.calls.includes('24_75'));
+  assert.equal(incidence.plainCap.result.status,'incomplete');
+  assert.equal(incidence.plainCap.result.detail,'grade-incidence-incomplete');
+  assert.equal(incidence.projectedGood.result.status,'ok');
+  assert.equal(incidence.projectedGood.result.edgeId,'21:0:0');
+  assert.ok(incidence.projectedGood.calls.includes('24_75'));
+  assert.notEqual(incidence.projectedBad.result.status,'ok');
+  assert.ok(incidence.projectedBad.result.gradeConflicts.nodes.includes('23'));
+  assert.equal(incidence.projectedCap.result.status,'incomplete');
+  assert.equal(incidence.projectedCap.result.detail,'grade-incidence-incomplete');
+  assert.equal(incidence.projectedCancel.result.status,'cancelled');
+  console.log('PASS bounded path incidence: delayed and unseen conflicts, valid paths, cap, missing cell, cancellation, section boundary and projected approach');
   const expanded=await p.evaluate(async({main,stations})=>{
    const keys=['22_75',...Array.from({length:8},(_,i)=>'22_'+(76+i))];let calls=[];
    const r=await AtlasTopology.loadRoute({cells:keys},...stations,async k=>{calls.push(k);return k==='22_75'?[main[0]]:k==='22_83'?main.slice(1):[]});
