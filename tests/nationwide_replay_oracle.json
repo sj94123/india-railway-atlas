@@ -1,0 +1,243 @@
+{
+  "schemaVersion": 1,
+  "runId": 49080806091,
+  "artifactId": 16661993277,
+  "archiveSha256": "d5b535ab407cf4bba4a3a019de55c0573525b5ae7a549b33933fd25aafd09455",
+  "manifestSha256": "502d476a799991a6c388474431aa5077baeeb97a46e7342fdd227c6e45d4374d",
+  "stationsSha256": "5b69356646a09a9bf20011cdc883f1e2691996884930e24d956376fd3e6d76be",
+  "snapshotCommit": "e34e145a015b074c03fdc745c3bcda95c163e0fe",
+  "baselineCommit": "7a6e8504d40702ac2afa7b52cb787f3681dac608",
+  "engineBlob": "462567c6fcebda6b2483b7d2d2e46e247d7773b3",
+  "filteredInputSha256": "293fb5143309f2fdaceb599d0c51f53f46d4ec902e9645966ff136fe25a16dac",
+  "previousReplayReportSha256": "eb68874228d5753d570e2d027e927f2f3259bce88ec247bf829d5577c72b1b4d",
+  "source": "Issue #1 comments 7678495796 and 7678933372; provisional mapped routing, not official mileage or station ownership. Distances rounded to 0.001 km; tolerance 0.001 km. Previous report digest records prior evidence, not the new report format.",
+  "stations": {
+    "INDB": "560706957",
+    "DWX": "664210317",
+    "UJN": "664194936",
+    "MKC": "664256999",
+    "RTM": "747164567",
+    "NAD": "osm-way-1363299986",
+    "BPL": "12088458538",
+    "BSL": "2669107246",
+    "NDLS": "6131069513",
+    "GZB": "6354716753",
+    "MMCT": "2630075008",
+    "NZM": "1988585233",
+    "CSMT": "12176277888",
+    "HWH": "3321321335",
+    "GHY": "2669094329",
+    "BRC": "2669085037",
+    "ST": "414782961",
+    "BVI": "3347009325",
+    "JL": "606355995",
+    "NK": "794350354"
+  },
+  "pairs": [
+    [
+      "INDB",
+      "DWX",
+      "1534503410:0:9",
+      "207555742:0:3",
+      38.866,
+      8,
+      true
+    ],
+    [
+      "DWX",
+      "UJN",
+      "207555742:0:3",
+      "1157765264:0:0",
+      40.503,
+      8,
+      true
+    ],
+    [
+      "DWX",
+      "MKC",
+      "207555742:0:3",
+      "667914848:0:1",
+      36.317,
+      8,
+      false
+    ],
+    [
+      "RTM",
+      "NAD",
+      "60144825:0:4",
+      "807749573:0:1",
+      41.495,
+      8,
+      false
+    ],
+    [
+      "BPL",
+      "BSL",
+      "372800724:0:10",
+      "202307555:0:1",
+      398.858,
+      8,
+      true
+    ],
+    [
+      "NDLS",
+      "GZB",
+      null,
+      "1316288836:0:2",
+      23.697,
+      8,
+      false
+    ],
+    [
+      "NDLS",
+      "MMCT",
+      null,
+      "807549712:0:10",
+      1386.355,
+      40,
+      true
+    ],
+    [
+      "NZM",
+      "CSMT",
+      "312031917:0:7",
+      "1314987916:0:0",
+      1384.063,
+      40,
+      true
+    ],
+    [
+      "HWH",
+      "GHY",
+      null,
+      "1318071812:0:9",
+      969.32,
+      48,
+      true
+    ],
+    [
+      "BRC",
+      "ST",
+      "966956028:0:8",
+      "1328060987:0:0",
+      129.837,
+      8,
+      true
+    ],
+    [
+      "ST",
+      "BVI",
+      "1328060987:0:0",
+      "376043042:0:5",
+      233.651,
+      8,
+      true
+    ],
+    [
+      "JL",
+      "NK",
+      "399105841:0:8",
+      "359268684:0:11",
+      233.057,
+      8,
+      true
+    ]
+  ],
+  "reviewedReport": {
+    "sourceRuns": [
+      49156581329,
+      49163264532
+    ],
+    "sourceJobs": [
+      151215457330,
+      151236871420
+    ],
+    "reportSha256": "841c050c4f01bbb8d21a7558da77f3a5019d3b63dd5cc4e719d7f717f01c153b",
+    "paths": {
+      "INDB–DWX": {
+        "steps": 183,
+        "edgeDigest": "4fd76e948520b0c70821ff759575c417c71c636e6fe956c0bfe32c10dcf9331c",
+        "reverseEdgeDigest": "700751b9aa37ca128f7b2e5a8728fc811c6f7c3aa38f8b902bea4011e68aaa90",
+        "geometryDigest": "15945c5515ad5fbb85342497a375e50b991117c471f1e452c9eb4a733e2a44d1",
+        "reverseGeometryDigest": "b19e92a2112b3d3ae22cb23c813c6fbaf1d3bc5a2ae8bb3c8b7736c1854ac536"
+      },
+      "DWX–UJN": {
+        "steps": 161,
+        "edgeDigest": "fea3b9b6fae1862092820a7443b4a651290aaed8b8b0639adb93a2dad8402966",
+        "reverseEdgeDigest": "4ec91527bb6099dba1672765dc371c7a54ad568961e8db1e6b5fe74be7245175",
+        "geometryDigest": "410f7b4d9affec25f4bdb5167f6d63399c0790a43ac45920feacfb43e95a7b68",
+        "reverseGeometryDigest": "90ffa00d9049707d0dadc8ec764a4ffb175a77b0b6d91d95a554787d8f46b56e"
+      },
+      "DWX–MKC": {
+        "steps": 147,
+        "edgeDigest": "677ece792bd082dddf7d02840dd59888565cf7deab20bbce412832bab262882c",
+        "reverseEdgeDigest": "867ef7b35321d2813a031fe3d87bf26b76faeb50965e218e4bdc00ab0c97982d",
+        "geometryDigest": "b18bb8421cc40e0b9f1edcbfeb4fefa7961e8bf9a3844b44eeb458b09238bc75",
+        "reverseGeometryDigest": "9871daac317f1e63de5b3051c2480c92beaf8acd9689fc62a135643b5d7bd122"
+      },
+      "RTM–NAD": {
+        "steps": 210,
+        "edgeDigest": "c3f12529c22262bdd41a06ab955e54d5779d001509e0f9895cbd488122ce95dc",
+        "reverseEdgeDigest": "421c41cd5ca590253ddd10f213e7b98e840e97906317e5b9263b48234e7902ba",
+        "geometryDigest": "a88bbdadddb030404cfd24d70f83fafaa98857c682aa5bfb567ce5a2ea9c99ab",
+        "reverseGeometryDigest": "741c089b6d715b2b4a84a31e09a5a9edc64f69fe83d13b0a8acf734ff68ba25e"
+      },
+      "BPL–BSL": {
+        "steps": 2005,
+        "edgeDigest": "01312fcf7aec8aad36d5271e78378ec1b9a0f086f27eac58861fd47d23368848",
+        "reverseEdgeDigest": "ff9b79174a4b9e4e882b969d9a0d5d69f1b5e33f3cee76a407235ba7d92d374b",
+        "geometryDigest": "a01e43c670aa3594ba2b743e1413bb1ce101ab9bc930fa565ff0f738cf79ba9b",
+        "reverseGeometryDigest": "32b07de93f6cc225633e8f44edd06094a1bed1dbf5b078ba2c86566af1f5999a"
+      },
+      "NDLS–GZB": {
+        "steps": 247,
+        "edgeDigest": "e018b3d4c39143545ed8bc06201a944a60b256a313eb833d66c6a3a2daee0bf4",
+        "reverseEdgeDigest": "d42bdf18b5c680483bb0b2d5aa5add17f8806204a91d059d3bdafc427d48e8f3",
+        "geometryDigest": "87cfa8d32adc4caca1a08304aef0336de1f078834bd210c55e01caf72d57f78e",
+        "reverseGeometryDigest": "9f76a84ffa095181329df1f5109df30eb8da1c6778e723c2272c4f7d4d28bd53"
+      },
+      "NDLS–MMCT": {
+        "steps": 6809,
+        "edgeDigest": "2f382011bd0b9b881f8f1d7683101dc3fa5aca85153b2fc6a3bf4cff361ee2f6",
+        "reverseEdgeDigest": "68953d65fb5f8002f0fbaf5dd931a91101b06f222eae1dd1963805d1e1efaf23",
+        "geometryDigest": "cb7fc0affca279029f0bbd975c3c230d42f5c3a743cab4dc62293b1f46b3a9d0",
+        "reverseGeometryDigest": "42da411c4505f3701567a2cd05f0049b966daf8748d3167f98fa89c61518c48d"
+      },
+      "NZM–CSMT": {
+        "steps": 6839,
+        "edgeDigest": "4c3a1f210d67df3cf4ef1c969cf396174ab6e8393c01257fd40644e44c02704e",
+        "reverseEdgeDigest": "3bffdbec2016d5d521562798476dc57d79e5344f0cf9377e93a0ca693c0f9b95",
+        "geometryDigest": "3e04cb893c30ed859b7f994ee5cd4febb19e9a22beb57e58fb385b7e3ce3adbf",
+        "reverseGeometryDigest": "17008271af946153a551500059ff1ab4ef17bfb5ffe36f392ae0168ba2beeda9"
+      },
+      "HWH–GHY": {
+        "steps": 5357,
+        "edgeDigest": "7445e9c2690fc952d811a920f3c740064e4b75eb319323e2fcb83730507a3966",
+        "reverseEdgeDigest": "7993029c46d0077c6e5c9848e94f3aa32679f1736cea24277274ae1be03428ad",
+        "geometryDigest": "c7c16ce8f32a724e791478d2967dcb00fcce2fa240ae925d89a796750b0c64fc",
+        "reverseGeometryDigest": "9f5e20195bb89468cd7819a506f79aa0919d7c97a1696dd7404c30605a7c38f1"
+      },
+      "BRC–ST": {
+        "steps": 530,
+        "edgeDigest": "d888aa91b9d2bbda6e2ee4a9cdec0b020f5e8d10bdd12b5ee20780f03dc102e6",
+        "reverseEdgeDigest": "e5b612036fe22dc0f388e434358c3a98b9f9db2e33f4d7729b87bf3a9affbb81",
+        "geometryDigest": "90ef916901671fb13e3a516993eb56df0154251ca5d7bf01ae7bbb272eae357c",
+        "reverseGeometryDigest": "2fc39de8f8a4ac481268b88f22c1195d82f32b08d6aade414741a98a96d3e830"
+      },
+      "ST–BVI": {
+        "steps": 969,
+        "edgeDigest": "358f7cf0a2910985f183c8c22109be499b828cbc9e5bb625263d9255f8aa877d",
+        "reverseEdgeDigest": "04bc2755fec55a5b0c0733f61326b4d23f09f1dd8fef9dd6236fba55cdad370e",
+        "geometryDigest": "3cd6fbb75c934b6a29af5aa9a7aabec04679a91d0f14605cc130709896a7903c",
+        "reverseGeometryDigest": "984b5fd9ee3d2e55b0e3e0d835e6e73c5787926b22b59bf3da4802e81469eefd"
+      },
+      "JL–NK": {
+        "steps": 979,
+        "edgeDigest": "750a74314fe9e3698020d436184a11bd224e73b3cda35292564fc2398bf0e6d8",
+        "reverseEdgeDigest": "6280483ff493867e0e5f28fadbcfba71bafeb26f8d01a1fb5661c9270234a3ef",
+        "geometryDigest": "86361fa2e050767ad7a63dc9adcbe432f7a8d079a857e417bcc28634f5bcf3c0",
+        "reverseGeometryDigest": "44641a7ca7cdd73417e83c7ffaede708b293d0d0b4a8367e9b68757a60ed2422"
+      }
+    }
+  }
+}
