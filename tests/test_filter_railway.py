@@ -45,9 +45,10 @@ class FilterRailway(unittest.TestCase):
                     (104, "disused:railway", [7, 8]),
                     (105, "abandoned:railway", [9, 10]),
                     (106, "highway", [11, 12]),
+                    (107, "abandoned:railway", [9, 10]),
                 ]:
                     writer.add_way(osmium.osm.mutable.Way(id=wid, nodes=nodes,
-                        tags={key: "rail" if key != "highway" else "residential"}))
+                        tags={key: "ferry" if wid == 107 else ("rail" if key != "highway" else "residential")}))
             timestamp = "2020-01-02T03:04:05Z"
             subprocess.run(["osmium", "cat", str(original), "-o", str(source),
                             "--output-header=osmosis_replication_timestamp=" + timestamp],
@@ -61,7 +62,7 @@ class FilterRailway(unittest.TestCase):
             report = filter_candidate(source, output, evidence, digest, fixture=True)
             captured = Capture()
             captured.apply_file(str(output))
-            self.assertEqual(set(captured.ways), {101, 102, 103, 104, 105})
+            self.assertEqual(set(captured.ways), {101, 102, 103, 104, 105, 107})
             self.assertEqual(captured.nodes, set(range(1, 11)) | {13})
             self.assertEqual(captured.ways[104], ({"disused:railway": "rail"}, [7, 8]))
             self.assertEqual(captured.ways[105], ({"abandoned:railway": "rail"}, [9, 10]))
@@ -74,6 +75,9 @@ class FilterRailway(unittest.TestCase):
             self.assertIn("w/disused:railway", report["filter"]["command"])
             self.assertIn("w/abandoned:railway", report["filter"]["command"])
             self.assertTrue(report["policy"]["includeReferencedObjects"])
+            self.assertEqual(report["policy"]["role"],"broad-acquisition")
+            self.assertEqual(report["policy"]["eligibleOutputPolicyVersion"],2)
+            self.assertEqual(captured.ways[107], ({"abandoned:railway":"ferry"}, [9,10]))
             self.assertTrue(report["filter"]["osmiumVersion"])
             self.assertEqual(json.loads(evidence.read_text()), report)
             with self.assertRaisesRegex(ValueError, "outputs must not exist"):

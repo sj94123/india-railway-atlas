@@ -52,11 +52,52 @@ previous_stations=json.loads(old_stations_path.read_text()) if old_stations_path
 counts=collections.Counter()
 topology_audit=collections.Counter()
 way_audit={}
+excluded_way_ids={}
 def tags(t):
     keys=("name","ref","railway:ref","railway","tracks","gauge","electrified","voltage","frequency","maxspeed","service","construction","proposed","construction:railway","proposed:railway","usage","station","public_transport","network","operator","name:en","railway:station_category")
     if args.topology_v2:
         keys+=("bridge","tunnel","layer","disused","abandoned","disused:railway","abandoned:railway")
     return {k:t[k] for k in keys if k in t}
+
+def v2_exclusion(t):
+    """Broad acquisition is not eligibility. Preserve raw lifecycle tags on eligible rail.
+    A typed inactive rail remains evidence, not proof of current operation.
+    Untyped or conflicting lifecycle claims are quarantined rather than guessed.
+    """
+    kind=t.get("railway")
+    states=("construction","proposed","disused","abandoned")
+    rail=("rail","narrow_gauge")
+    flags=[s+":railway" for s in states if t.get(s+":railway")]
+    category=(kind or "lifecycle")+(" "+" ".join(flags) if flags else "")
+    category=category.replace(" ","|")
+    if kind in ("station","halt"):
+        return "station-area:"+category
+    if kind not in rail+states and not flags:
+        return "outside-policy:"+(kind or "untagged")
+    if t.get("service") in ("siding","spur","yard"):
+        return "service:"+t.get("service")+":"+category
+    values=[t.get(k) for k in flags]
+    if kind in states and t.get(kind):
+        values.append(t.get(kind))
+    if kind is not None and kind not in rail+states:
+        return "nonrail-direct:"+category
+    if any(value in ("platform","subway","tram","light_rail","monorail","ferry",
+                     "train_ferry","funicular","miniature","preserved","station","halt")
+           for value in values):
+        return "nonrail-lifecycle:"+category
+    # A boolean or unspecified namespace is not evidence of track type.
+    if any(value not in rail and value not in ("yes","no") for value in values):
+        return "unresolved-lifecycle:"+category
+    typed={value for value in values if value in rail}
+    if kind in rail:
+        typed.add(kind)
+    if len(typed)>1:
+        return "conflicting-rail-type:"+category
+    if not typed:
+        return "unresolved-lifecycle:"+category
+    if any(t.get(k) not in rail for k in flags):
+        return "unresolved-lifecycle:"+category
+    return None
 
 def vertex_runs(nodes, invalid_indices):
     """Keep original indices; invalid locations terminate a run, never bridge a gap."""
@@ -102,12 +143,16 @@ class Rails(osmium.SimpleHandler):
         t=w.tags
         if t.get("railway") in ("station","halt"):
             self.station_candidate(w,"way")
-            return
-        lifecycle=("construction:railway","proposed:railway")
-        if args.topology_v2:lifecycle+=("disused:railway","abandoned:railway")
-        if t.get("railway") not in ("rail","narrow_gauge","construction","proposed","disused","abandoned") and not any(t.get(k) for k in lifecycle):return
-        excluded=("siding","spur","yard") if args.topology_v2 else ("siding","spur","yard","crossover")
-        if t.get("service") in excluded:return
+        if args.topology_v2:
+            reason=v2_exclusion(t)
+            if reason is not None:
+                excluded_way_ids[str(w.id)]=reason
+                return
+        else:
+            if t.get("railway") in ("station","halt"):return
+            lifecycle=("construction:railway","proposed:railway")
+            if t.get("railway") not in ("rail","narrow_gauge","construction","proposed","disused","abandoned") and not any(t.get(k) for k in lifecycle):return
+            if t.get("service") in ("siding","spur","yard","crossover"):return
         if args.topology_v2:
             before=topology_audit["invalid_vertices"]
             invalid=[]
@@ -164,7 +209,7 @@ def metro(s):
     return s["tags"].get("station") in ("subway","light_rail","monorail") or s["tags"].get("railway")=="subway"
 for s in sorted(stations,key=lambda s:(not bool(code(s)),s.get("osm_type")!="node")):
     c=code(s)
-    matches=[q for q in by_code[c] if c and metro(s)==metro(q) and abs(s["lat"]-q["lat"])<.005 and abs(s["lon"]-q["lon"])<.005]
+    matches=[q for q in by_code.get(c, ()) if c and metro(s)==metro(q) and abs(s["lat"]-q["lat"])<.005 and abs(s["lon"]-q["lon"])<.005]
     if matches:
         q=matches[0]
         evidence={"kept":q["id"],"removed":s["id"],"code":c}
@@ -182,7 +227,7 @@ stations=dedup
 if args.topology_v2 and not args.fixture and len(stations)<1000:
     raise SystemExit("Incomplete final station extract")
 old_codes={code(s) for s in previous_stations if code(s)}
-new_codes=set(by_code)-old_codes
+new_codes={c for c in by_code if c}-old_codes
 audit={"generated":datetime.datetime.now(datetime.timezone.utc).isoformat(),"previous_records":len(previous_stations),"raw_station_sources":dict(station_sources),"invalid_locations":dict(invalid_stations),"final_records":len(stations),"recovered_area_stations":recovered,"new_codes":sorted(new_codes),"missing_codes":[s for s in stations if not code(s)],"missing_names":[s for s in stations if not s["tags"].get("name")],"duplicate_representations_removed":duplicates,"ambiguous_codes":{c:v for c,v in by_code.items() if len(v)>1}}
 if args.topology_v2:
     if len(raw_records) != sum(station_sources.values()):
@@ -217,6 +262,8 @@ print("Station audit:",json.dumps({k:v for k,v in audit.items() if k in ("previo
 manifest={"source":"Geofabrik India OpenStreetMap extract","license":"ODbL-1.0","generated":datetime.datetime.now(datetime.timezone.utc).isoformat(),"cells":sorted(tiles),"stations":len(stations),"ways":dict(counts)}
 if args.topology_v2:
     manifest.update(topologySchemaVersion=2,topologyAudit=dict(topology_audit),prototype=True,fixture=args.fixture)
+    manifest["railEligibility"]={"version":2,"excludedWayIds":excluded_way_ids,
+        "excludedCategories":dict(collections.Counter(excluded_way_ids.values()))}
     manifest["inputEvidence"]={"filteredInputSha256":digest(args.input),"filteredInputBytes":pathlib.Path(args.input).stat().st_size}
     if baseline_evidence:manifest["baseline"]=baseline_evidence
     if args.fixture:manifest["source"]="Synthetic test fixture (not railway data)"

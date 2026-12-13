@@ -94,6 +94,7 @@ def source_way_check(records, way_audit):
     """Compare one input way at a time; do not build a second nationwide graph."""
     seen = set()
     excluded = collections.Counter()
+    excluded_ids = {}
     included = collections.Counter()
     lifecycle_keys = ("construction:railway", "proposed:railway",
                       "disused:railway", "abandoned:railway")
@@ -105,19 +106,42 @@ def source_way_check(records, way_audit):
         category = kind or "lifecycle"
         if flags:
             category += "|" + "|".join(flags)
-        if kind in ("station", "halt"):
-            excluded["station-area:" + category] += 1
-            return
-        if kind not in ("rail", "narrow_gauge", "construction", "proposed",
-                        "disused", "abandoned") and not flags:
-            excluded["outside-policy:" + (kind or "untagged")] += 1
-            return
+        # Independently classify captured input, without importing the extractor.
+        track_types = {"rail", "narrow_gauge"}
+        states = {"construction", "proposed", "disused", "abandoned"}
+        nonrail = {"platform", "subway", "tram", "light_rail", "monorail", "ferry",
+                   "train_ferry", "funicular", "miniature", "preserved", "station", "halt"}
         service = t.get("service")
-        if service in ("siding", "spur", "yard"):
-            excluded["service:" + service + ":" + category] += 1
-            return
+        claims = {t.get(k) for k in flags}
+        if kind in states and t.get(kind):
+            claims.add(t.get(kind))
+        types = claims & track_types
+        if kind in track_types:
+            types.add(kind)
+        reason = None
+        if kind in {"station", "halt"}:
+            reason = "station-area:" + category
+        elif kind not in track_types | states and not flags:
+            reason = "outside-policy:" + (kind or "untagged")
+        elif service in {"siding", "spur", "yard"}:
+            reason = "service:" + service + ":" + category
+        elif kind is not None and kind not in track_types | states:
+            reason = "nonrail-direct:" + category
+        elif claims & nonrail:
+            reason = "nonrail-lifecycle:" + category
+        elif claims - track_types - {"yes", "no"}:
+            reason = "unresolved-lifecycle:" + category
+        elif len(types) > 1:
+            reason = "conflicting-rail-type:" + category
+        elif not types or any(t.get(k) not in track_types for k in flags):
+            reason = "unresolved-lifecycle:" + category
         key = str(w.id)
-        require(key not in seen, f"duplicate included source way {key}")
+        if reason is not None:
+            require(key not in excluded_ids and key not in seen, "duplicate excluded input way")
+            excluded[reason] += 1
+            excluded_ids[key] = reason
+            return
+        require(key not in seen and key not in excluded_ids, f"duplicate included source way {key}")
         seen.add(key)
         require(key in way_audit, f"independent source way missing from audit {key}")
         included[category] += 1
@@ -149,7 +173,8 @@ def source_way_check(records, way_audit):
     def finish():
         require(seen == set(way_audit), "independent source way enumeration mismatch")
         return {"includedWays": len(seen), "includedCategories": dict(sorted(included.items())),
-                "excludedCategories": dict(sorted(excluded.items()))}
+                "excludedCategories": dict(sorted(excluded.items())),
+                "excludedWayIds": excluded_ids}
 
     return check, finish
 
@@ -430,10 +455,26 @@ def validate(root, *, allow_prototype=False, allow_fixture=False, check_overview
     require(len({str(s["id"]) for s in stations}) == len(stations), "duplicate station identity")
     require(all(number(s.get("lat"), 90) and number(s.get("lon"), 180) for s in stations),
             "invalid station coordinates")
+    policy = manifest.get("railEligibility")
+    require(isinstance(policy, dict) and policy.get("version") == 2,
+            "missing rail eligibility policy v2")
+    excluded_ids = policy.get("excludedWayIds")
+    require(isinstance(excluded_ids, dict) and all(NODE.fullmatch(k) and isinstance(reason, str)
+            and reason for k, reason in excluded_ids.items()), "invalid excluded way evidence")
+    require(not (set(excluded_ids) & set(way_audit)), "excluded way emitted")
+    require(dict(collections.Counter(excluded_ids.values())) == policy.get("excludedCategories"),
+            "excluded category counts mismatch")
+    require(isinstance(station_audit.get("new_codes"), list) and
+            all(isinstance(c, str) and c.strip() for c in station_audit["new_codes"]),
+            "blank new station code")
     check_way, finish_ways = source_way_check(records, way_audit)
     check_station_evidence(manifest, station_audit, stations, filtered_input=filtered_input,
                            baseline=baseline, baseline_commit=baseline_commit, check_way=check_way)
     external_way_metrics = finish_ways() if filtered_input is not None else None
+    if external_way_metrics is not None:
+        require(external_way_metrics["excludedWayIds"] == excluded_ids and
+                external_way_metrics["excludedCategories"] == policy["excludedCategories"],
+                "independent source exclusion evidence mismatch")
     overview = build_overview(records)
     if check_overview:
         require(read(root / "overview.json") == overview, "overview differs from validated runs")

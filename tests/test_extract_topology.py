@@ -276,6 +276,62 @@ class ExtractTopology(unittest.TestCase):
                 self.assertNotEqual(p.returncode,0)
             print(json.dumps({"measurement":"synthetic actual v2 PBF tiles only","rawBytes":raw_bytes,"gzipBytes":gzip_bytes,"runs":len(records),"tileDuplicateCopies":copies}))
 
+    def test_rail_eligibility_and_uncoded_halt(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base=pathlib.Path(tmp)
+            source, out=base/"policy.osm.pbf", base/"v2"
+            # All geometries and IDs are synthetic. Exclusions remain independently auditable.
+            ways={
+                101:{"railway":"rail","gauge":"1676"},
+                102:{"railway":"narrow_gauge"},
+                103:{"construction:railway":"rail"},
+                104:{"railway":"proposed","proposed":"rail"},
+                105:{"disused:railway":"rail"},
+                106:{"abandoned:railway":"narrow_gauge"},
+                107:{"railway":"rail","disused:railway":"rail"},
+                108:{"railway":"platform","construction:railway":"rail"},
+                109:{"railway":"rail","construction:railway":"subway"},
+                110:{"abandoned:railway":"ferry"},
+                111:{"proposed:railway":"tram"},
+                112:{"railway":"construction"},
+                113:{"disused:railway":"yes"},
+                114:{"railway":"rail","proposed:railway":"narrow_gauge"},
+                115:{"railway":"construction","construction":"platform"},
+                116:{"railway":"rail","service":"yard"},
+                117:{"railway":"rail","construction:railway":"mystery"},
+                118:{"railway":"station","area":"yes","ref":"AREA"},
+            }
+            with osmium.SimpleWriter(str(source)) as writer:
+                for nid,location,tags in [(1,(77.1,22.1),{"railway":"halt","name":"Uncoded fixture"}),
+                                          (2,(77.2,22.1),{"railway":"station","ref":"GOOD"}),
+                                          (3,(77.2,22.2),{})]:
+                    writer.add_node(osmium.osm.mutable.Node(id=nid,location=location,tags=tags))
+                for wid,tags in ways.items():
+                    writer.add_way(osmium.osm.mutable.Way(id=wid,nodes=[1,2,3,1] if wid==118 else [1,2],tags=tags))
+            subprocess.run([sys.executable,str(ROOT/"scripts/extract.py"),str(source),
+                "--topology-v2","--fixture","--output",str(out)],check=True,cwd=ROOT)
+            opts=dict(allow_prototype=True,allow_fixture=True,check_overview=False,filtered_input=source)
+            _, metrics=validate(out,**opts)
+            m=json.loads((out/"manifest.json").read_text())
+            a=json.loads((out/"way-audit.json").read_text())
+            self.assertEqual(set(a),{str(i) for i in range(101,108)})
+            self.assertEqual(set(m["railEligibility"]["excludedWayIds"]),{str(i) for i in range(108,119)})
+            self.assertEqual(m["railEligibility"]["excludedWayIds"],metrics["externalSourceWays"]["excludedWayIds"])
+            self.assertEqual(m["railEligibility"]["excludedWayIds"]["110"],"nonrail-lifecycle:lifecycle|abandoned:railway")
+            self.assertEqual(m["railEligibility"]["excludedWayIds"]["112"],"unresolved-lifecycle:construction")
+            self.assertEqual(m["railEligibility"]["excludedWayIds"]["114"],"conflicting-rail-type:rail|proposed:railway")
+            station=json.loads((out/"station-audit.json").read_text())
+            self.assertEqual(station["new_codes"],["AREA","GOOD"])
+            self.assertEqual([s["id"] for s in station["missing_codes"]],[1])
+            # Internally consistent disappearance of excluded evidence is still detected.
+            p=m["railEligibility"]
+            reason=p["excludedWayIds"].pop("110")
+            p["excludedCategories"][reason]-=1
+            if not p["excludedCategories"][reason]:del p["excludedCategories"][reason]
+            (out/"manifest.json").write_text(json.dumps(m))
+            with self.assertRaisesRegex(ValueError,"independent source exclusion evidence"):
+                validate(out,**opts)
+
     def test_independent_station_fields_and_area_outcomes(self):
         with tempfile.TemporaryDirectory() as tmp:
             base = pathlib.Path(tmp)

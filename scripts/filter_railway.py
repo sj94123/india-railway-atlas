@@ -6,7 +6,10 @@ import json
 import pathlib
 import subprocess
 
-POLICY_VERSION = 1
+# Acquisition intentionally retains lifecycle candidates including nonrail/ambiguous
+# values, so the independent output verifier can account for their exclusions.
+# This is not the rail geometry eligibility predicate.
+POLICY_VERSION = 2
 EXPRESSIONS = (
     "w/railway=rail,narrow_gauge,construction,proposed,disused,abandoned",
     "w/construction:railway",
@@ -51,7 +54,8 @@ def filter_candidate(source, output, evidence, expected_sha256, source_url=None,
     if sha256(source) != digest:
         raise ValueError("Upstream input changed while filtering")
     policy = {"version": POLICY_VERSION, "expressions": list(EXPRESSIONS),
-              "includeReferencedObjects": True}
+              "includeReferencedObjects": True, "role": "broad-acquisition",
+              "eligibleOutputPolicyVersion": 2}
     report = {
         "schemaVersion": 1, "fixture": fixture, "policy": policy,
         "policySha256": hashlib.sha256(json.dumps(policy, sort_keys=True, separators=(",", ":")).encode()).hexdigest(),
