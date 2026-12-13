@@ -175,12 +175,57 @@ function attachment(graph,s){
  }
  return {...best,status:'ok',sg,mode:'provisional projected station'};
 }
-function route(rows,a,b){
- const graph=build(rows);
- return {...routeGraph(graph,a,b),gradeConflicts:graph.gradeConflicts};
+// Explicit selection is a provisional endpoint, not evidence of station ownership.
+function snapshotIdentity(m){
+ const sha=m?.inputEvidence?.filteredInputSha256;
+ if(m?.topologySchemaVersion!==2||!m.generated||(!m.fixture&&!/^[a-f0-9]{64}$/.test(sha||'')))return null;
+ return JSON.stringify([2,m.generated,sha||'fixture',!!m.fixture]);
 }
-function routeGraph(graph,a,b){
- const ac=attachment(graph,a),bc=attachment(graph,b);
+const stationBinding=s=>JSON.stringify([String(s.id),s.osm_type||'',s.lat,s.lon,tagsKey(s.tags)]);
+function anchorCandidates(graph,s,snapshot){
+ if(!snapshot||networkScope(s.tags).blocked)return [];
+ const sg=gauges(s.tags?.gauge),st=s.tags||{};
+ const near=graph.segments.filter(e=>!e.w.tags.service&&e.gs.length===1&&(!sg.length||sg.includes(e.gs[0]))&&['bridge','tunnel','layer'].every(k=>!st[k]||String(st[k])===String(e.w.tags[k]||'')))
+  .map(e=>projection(s,e)).filter(c=>c.d<=500).sort((a,b)=>a.d-b.d||a.e.id.localeCompare(b.e.id));
+ if(!near.length)return [];
+ return near.filter(c=>c.d<=near[0].d+25).map(c=>{
+  const e=c.e,t=e.w.tags;
+  return {selection:{snapshot,station:stationBinding(s),edgeId:e.id,gauge:e.gs[0],geometry:JSON.stringify([e.u,e.v,e.p.lat,e.p.lon,e.q.lat,e.q.lon,tagsKey(t)]),t:c.t},point:[c.p.lat,c.p.lon],points:[[e.p.lat,e.p.lon],[e.q.lat,e.q.lon]],metres:c.d,name:t.name||t.ref||'Unnamed mapped track',network:networkScope(t).scope};
+ });
+}
+function selectedAttachment(graph,s,choice,snapshot){
+ const ordinary=attachment(graph,s);
+ if(ordinary.status==='attachment-conflict'||ordinary.status==='attachment-network-blocked'||ordinary.mode==='shared station node')return {status:'selected-anchor-invalid'};
+ if(!choice||!snapshot||choice.snapshot!==snapshot||choice.station!==stationBinding(s))return {status:'selected-anchor-invalid'};
+ const match=anchorCandidates(graph,s,snapshot).find(c=>c.selection.edgeId===choice.edgeId&&c.selection.geometry===choice.geometry&&c.selection.gauge===choice.gauge&&c.selection.t===choice.t);
+ if(!match)return {status:'selected-anchor-invalid'};
+ const e=graph.segments.find(e=>e.id===choice.edgeId),c=projection(s,e);
+ return {...c,node:null,status:'ok',sg:[choice.gauge],mode:'provisional user-selected track',selectedEdgeId:e.id};
+}
+async function loadAnchorChoices(manifest,a,b,fetchTile,{limit=48,active=()=>true}={}){
+ const snapshot=snapshotIdentity(manifest);
+ if(!snapshot)return {status:'selected-anchor-invalid'};
+ const {ordered,required}=tilePlan(manifest.cells,a,b),available=new Set(ordered),rows=[],loaded=new Set();
+ if(required>limit)return {status:'incomplete'};
+ for(let i=0;i<required;i+=8)if(!await addTiles(ordered.slice(i,Math.min(i+8,required)),rows,loaded,fetchTile,active))return {status:'cancelled'};
+ while(active()){
+  const evidence=incidenceEvidence(endpointIncidence(rows,[a,b]),available,loaded);
+  if(evidence.invalid||evidence.missing.length>limit-loaded.size)return {status:'incomplete'};
+  if(evidence.missing.length){
+   for(let i=0;i<evidence.missing.length;i+=8)if(!await addTiles(evidence.missing.slice(i,i+8),rows,loaded,fetchTile,active))return {status:'cancelled'};
+   continue;
+  }
+  const graph=build(rows);
+  return {status:'ok',choices:[a,b].map(s=>{const ordinary=attachment(graph,s);return {status:ordinary.status,candidates:ordinary.status==='attachment-ambiguous'?anchorCandidates(graph,s,snapshot):[]};}),loaded:loaded.size};
+ }
+ return {status:'cancelled'};
+}
+function route(rows,a,b,options={}){
+ const graph=build(rows);
+ return {...routeGraph(graph,a,b,options),gradeConflicts:graph.gradeConflicts};
+}
+function routeGraph(graph,a,b,{selections=[],snapshot=null}={}){
+ const ac=selections[0]?selectedAttachment(graph,a,selections[0],snapshot):attachment(graph,a),bc=selections[1]?selectedAttachment(graph,b,selections[1],snapshot):attachment(graph,b);
  if(ac.status!=='ok'||bc.status!=='ok')return {status:ac.status!=='ok'?ac.status:bc.status};
  const {nodes,adj}=graph;
  const start='@start',end='@end';
@@ -219,7 +264,7 @@ function routeGraph(graph,a,b){
  }
  while(k){const s=states.get(k),p=nodes.get(s.n);if(p)points.push([p.lat,p.lon]);if(anchors.has(s.n))selected.push(anchors.get(s.n));usedNodes.add(s.n);const step=prev.get(k);if(!step)break;if(!step.e.connector){ways.push(step.e.w);if(!step.e.gs.length)unknown=true;}k=step.prior;}
  points.reverse();ways.reverse();selected.reverse();
- return {status:'ok',points:points.filter((p,i)=>!i||p[0]!==points[i-1][0]||p[1]!==points[i-1][1]),km:final.d/1000,ways,gradeTransitions:usedTransitions(graph,usedNodes),incidenceNodes:incidenceNodes(graph,usedNodes),gauge:final.g,unknownGauge:unknown,unknownNetwork:ways.some(w=>networkScope(w.tags).scope==='unknown')||[a,b].some(s=>networkScope(s.tags).scope==='unknown'),attachments:selected.map(c=>({mode:c.mode,metres:c.d}))};
+ return {status:'ok',points:points.filter((p,i)=>!i||p[0]!==points[i-1][0]||p[1]!==points[i-1][1]),km:final.d/1000,ways,gradeTransitions:usedTransitions(graph,usedNodes),incidenceNodes:incidenceNodes(graph,usedNodes),gauge:final.g,unknownGauge:unknown,unknownNetwork:ways.some(w=>networkScope(w.tags).scope==='unknown')||[a,b].some(s=>networkScope(s.tags).scope==='unknown'),attachments:selected.map(c=>({mode:c.mode,metres:c.d,selectedEdgeId:c.selectedEdgeId}))};
 }
 // Full-run bbox indexing includes floor(lat),floor(lon) for every incident
 // run. Also load any indexed lower-side neighbors at integer boundaries.
@@ -291,7 +336,7 @@ function tilePlan(cells,a,b){
  scored.sort((a,b)=>Number(b.required)-Number(a.required)||a.corridor-b.corridor||a.endpoint-b.endpoint||a.k.localeCompare(b.k));
  return {ordered:scored.map(t=>t.k),required:scored.filter(t=>t.required).length};
 }
-async function loadRoute(manifest,a,b,fetchTile,{limit=48,active=()=>true}={}){
+async function loadRoute(manifest,a,b,fetchTile,{limit=48,active=()=>true,selections=[]}={}){
  const {ordered,required}=tilePlan(manifest.cells,a,b);
  const rows=[],loaded=new Set(),available=new Set(ordered);
  const meta=()=>({loaded:loaded.size,total:ordered.length,bounded:loaded.size<ordered.length,endpointTiles:required});
@@ -301,7 +346,13 @@ async function loadRoute(manifest,a,b,fetchTile,{limit=48,active=()=>true}={}){
   if(!active())return {status:'cancelled'};
   const endpointsComplete=ordered.slice(0,required).every(k=>loaded.has(k));
   if(endpointsComplete&&loaded.size){
-   result=route(rows,a,b);
+   if(selections.some(Boolean)){
+    const evidence=incidenceEvidence(endpointIncidence(rows,[a,b]),available,loaded);
+    if(evidence.invalid||evidence.missing.length>limit-loaded.size)return {status:'incomplete',detail:'grade-incidence-incomplete',...meta()};
+    if(evidence.missing.length){if(!await addTiles(evidence.missing.slice(0,8),rows,loaded,fetchTile,active))return {status:'cancelled'};continue;}
+   }
+   result=route(rows,a,b,{selections,snapshot:snapshotIdentity(manifest)});
+   if(result.status==='selected-anchor-invalid')return {...result,...meta()};
    if(result.status==='ok'){
     const evidence=incidenceEvidence(result,available,loaded);
     if(evidence.invalid||evidence.missing.length>limit-loaded.size)
@@ -421,5 +472,5 @@ async function loadSection(manifest,stations,clicked,point,fetchTile,{active=()=
    if(!await addTiles(evidence.missing.slice(i,i+8),rows,loaded,fetchTile,active))return {status:'cancelled'};
  }
 }
-return {key,unique,build,route,loadRoute,tilePlan,networkScope,lifecycle,section,loadSection};
+return {key,unique,build,route,loadRoute,loadAnchorChoices,tilePlan,networkScope,lifecycle,section,loadSection};
 })();
