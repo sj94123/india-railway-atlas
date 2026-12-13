@@ -43,6 +43,31 @@ const station=(p,ref)=>({id:p[0],osm_type:'node',lat:p[1],lon:p[2],tags:{railway
   assert.deepEqual(result.duplicate,path);for(const k of ['disconnected','badGauge','siding','lifecycle','split'])assert.equal(result[k],'no-path',k);
   assert.equal(result.ambiguous,'attachment-ambiguous');assert.ok(result.mixed&&result.conflict);
   assert.deepEqual(Object.values(result.networkCases),['no-path','no-path','no-path','ok']);assert.equal(result.unknownNetwork,true);
+  const lifecycle=await p.evaluate(({main,a,b,c,d,stations})=>{
+   const cases=[
+    [{disused:'yes'},'disused'],[{abandoned:'yes'},'abandoned'],
+    [{'proposed:railway':'rail'},'proposed'],[{construction:'rail'},'construction'],
+    [{railway:'construction',construction:'rail'},'construction'],
+    [{railway:'narrow_gauge'},'operational'],[{disused:' NO ',abandoned:'false',construction:'0'},'operational'],
+    [{construction:'minor'},'unknown'],[{disused:'yes',proposed:'rail'},'unknown'],
+    [{railway:'construction',construction:'no'},'unknown'],
+    [{railway:'rail','construction:railway':'narrow_gauge'},'unknown'],
+    [{railway:'construction',construction:'subway'},'unknown']
+   ];
+   const results=cases.map(([tags,expected])=>{
+    const middle={...main[1],tags:{...main[1].tags,...tags}};
+    const ways=[main[0],middle,main[2]];
+    return {expected,state:AtlasTopology.lifecycle(middle.tags),route:AtlasTopology.route(ways,...stations).status};
+   });
+   const active={...main[0],tags:{railway:'rail',gauge:'1676'}};
+   const adjacent=(id,tags)=>({...active,id,tags:{...active.tags,...tags},geometry:active.geometry.map(q=>({...q,lat:q.lat+.0001}))});
+   const inactive=adjacent(90,{'proposed:railway':'rail'}),abandoned=adjacent(91,{abandoned:'yes'}),building=adjacent(92,{construction:'rail'});
+   const evidence=parallelEvidence([active,inactive,abandoned,building]);
+   return {results,operational:evidence.get(featureKey(active)).operational,construction:evidence.get(featureKey(active)).construction,excluded:!evidence.has(featureKey(inactive))&&!evidence.has(featureKey(abandoned)),warning:gradeWarning({detail:'grade-incidence-incomplete'}),conflict:gradeWarning({gradeConflicts:{nodes:['1']}})};
+  },{main,a,b,c,d,stations});
+  for(const x of lifecycle.results){assert.equal(x.state,x.expected);assert.equal(x.route,x.expected==='operational'?'ok':'no-path',JSON.stringify(x));}
+  assert.equal(lifecycle.operational,1);assert.equal(lifecycle.construction,1);assert.ok(lifecycle.excluded);
+  assert.match(lifecycle.warning,/Grade incidence evidence incomplete/);assert.match(lifecycle.conflict,/Conflicting bridge\/tunnel/);
   // Six complete real OSM way runs from #51 artifact 16661993277, Dec 11 2026
   // Geofabrik India. OSM contributors, ODbL (https://www.openstreetmap.org/copyright).
   // ZIP SHA256 d5b535ab407cf4bba4a3a019de55c0573525b5ae7a549b33933fd25aafd09455.

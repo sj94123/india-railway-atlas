@@ -24,7 +24,32 @@ function networkScope(t){
  const blocked=conflict||['metro','other','cross_border_network'].includes(scope);
  return {scope,conflict,blocked};
 }
-const eligible=t=>!networkScope(t).blocked&&['rail','narrow_gauge'].includes(t?.railway)&&!['construction','proposed','construction:railway','proposed:railway','disused:railway','abandoned:railway'].some(k=>positive(t[k]))&&(!t.service||t.service==='crossover');
+// Lifecycle classification uses only delivered source tags; does not establish official status.
+function lifecycle(t){
+ t=t||{};
+ const norm=v=>String(v??'').trim().toLowerCase();
+ const rail=['rail','narrow_gauge'],states=['construction','proposed','disused','abandoned'];
+ const kind=norm(t.railway),claims=new Set(),types=new Set();
+ if(rail.includes(kind))types.add(kind);
+ else if(states.includes(kind))claims.add(kind);
+ else if(kind)return 'unknown';
+ for(const state of states){
+  for(const field of [state,state+':railway']){
+   const v=norm(t[field]);
+   if(!v)continue;
+   if(['no','false','0'].includes(v)){
+    if(kind===state||[state,state+':railway'].some(k=>['yes','true','1',...rail].includes(norm(t[k]))))return 'unknown';
+    continue;
+   }
+   if(!['yes','true','1',...rail].includes(v))return 'unknown';
+   claims.add(state);
+   if(rail.includes(v))types.add(v);
+  }
+ }
+ if(types.size!==1||claims.size>1)return 'unknown';
+ return claims.size?[...claims][0]:'operational';
+}
+const eligible=t=>!networkScope(t).blocked&&lifecycle(t)==='operational'&&(!t.service||t.service==='crossover');
 const gauges=v=>typeof v==='string'&&/^[1-9]\d*(?:\s*;\s*[1-9]\d*)*$/.test(v.trim())?[...new Set(v.trim().split(/\s*;\s*/))]:[];
 const metres=(a,b)=>{const rad=Math.PI/180,d=(b.lat-a.lat)*rad,l=(b.lon-a.lon)*rad,h=Math.sin(d/2)**2+Math.cos(a.lat*rad)*Math.cos(b.lat*rad)*Math.sin(l/2)**2;return 12742000*Math.asin(Math.sqrt(Math.min(1,h)));};
 const tagsKey=t=>JSON.stringify(Object.entries(t||{}).sort(([a],[b])=>a.localeCompare(b)));
@@ -331,5 +356,5 @@ async function loadSection(manifest,stations,clicked,point,fetchTile,{active=()=
    if(!await addTiles(evidence.missing.slice(i,i+8),rows,loaded,fetchTile,active))return {status:'cancelled'};
  }
 }
-return {key,unique,build,route,loadRoute,tilePlan,networkScope,section,loadSection};
+return {key,unique,build,route,loadRoute,tilePlan,networkScope,lifecycle,section,loadSection};
 })();
