@@ -242,6 +242,25 @@ function incidenceEvidence(result,available,loaded){
  }
  return {invalid,missing:[...missing].sort()};
 }
+// Before rejecting an ambiguous endpoint, prove incidence at all potentially
+// relevant raw edge endpoints, including edges currently removed by grade
+// conflicts. A later tile can restore or invalidate one of those candidates.
+// Full-run bbox indexing plus the complete endpoint envelope supplies these
+// raw edges; local-group proof edges also lie wholly within that envelope.
+function endpointIncidence(rows,stations){
+ const nodes=new Map();
+ for(const w of unique(rows)){
+  if(!eligible(w.tags||{}))continue;
+  const g=w.geometry;
+  for(let i=1;i<g.length;i++){
+   const p=g[i-1],q=g[i];
+   if(stations.some(s=>String(s.id)===p.nodeId||String(s.id)===q.nodeId||projection(s,{p,q,u:p.nodeId,v:q.nodeId}).d<=500)){
+    nodes.set(p.nodeId,p);nodes.set(q.nodeId,q);
+   }
+  }
+ }
+ return {incidenceNodes:[...nodes.values()]};
+}
 async function addTiles(batch,rows,loaded,fetchTile,active){
  if(!active())return false;
  const chunks=await Promise.all(batch.map(fetchTile));
@@ -285,6 +304,12 @@ async function loadRoute(manifest,a,b,fetchTile,{limit=48,active=()=>true}={}){
    result=route(rows,a,b);
    if(result.status==='ok'){
     const evidence=incidenceEvidence(result,available,loaded);
+    if(evidence.invalid||evidence.missing.length>limit-loaded.size)
+     return {status:'incomplete',detail:'grade-incidence-incomplete',gradeConflicts:result.gradeConflicts,...meta()};
+    if(!evidence.missing.length)return {...result,...meta()};
+    priority=evidence.missing;
+   }else if(result.status==='attachment-ambiguous'){
+    const evidence=incidenceEvidence(endpointIncidence(rows,[a,b]),available,loaded);
     if(evidence.invalid||evidence.missing.length>limit-loaded.size)
      return {status:'incomplete',detail:'grade-incidence-incomplete',gradeConflicts:result.gradeConflicts,...meta()};
     if(!evidence.missing.length)return {...result,...meta()};

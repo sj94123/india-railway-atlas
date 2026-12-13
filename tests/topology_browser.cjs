@@ -203,6 +203,43 @@ const station=(p,ref)=>({id:p[0],osm_type:'node',lat:p[1],lon:p[2],tags:{railway
   assert.ok(group.positive.incidenceNodes.some(p=>p.nodeId==='2'));
   assert.ok(Math.abs(group.positive.km-group.reverse.km)<1e-9);
   console.log('PASS bounded local station track group, opposing directed anchors, rejection and clicked section');
+  const earlyAmbiguity=await p.evaluate(async()=>{
+ const make=(id,points,tags={})=>({id,run:0,tags:{railway:'rail',gauge:'1676',network:'IR',...tags},geometry:points.map((q,i)=>({nodeId:String(q[0]),lat:q[1],lon:q[2],vertexIndex:i}))});
+ const A={id:'osm-way-901',osm_type:'way',lat:22.70005,lon:75.8502,tags:{network:'IR'}};
+ const B={id:4,osm_type:'node',lat:22.7001,lon:75.86,tags:{network:'IR'}};
+ const short=make(101,[[3,22.7001,75.85],[4,22.7001,75.86]]);
+ const near=make(102,[[1,22.7,75.85],[2,22.7,75.86]]);
+ const long=make(103,[[1,22.7,75.85],[5,22.7,90.1]],{bridge:'yes'});
+ const hidden=make(104,[[6,22.71,90.1],[5,22.7,90.1],[7,22.69,90.1]],{tunnel:'yes'});
+ const cells=Array.from({length:55},(_,i)=>'22_'+(75+i));
+ const run=async(w,extra=[],limit=48,drop=[],cancel=false)=>{
+  const calls=[];let bytes=0,active=true;
+  const result=await AtlasTopology.loadRoute({cells:cells.filter(k=>!drop.includes(k))},A,B,async k=>{
+   calls.push(k);
+   const x=Number(k.split('_')[1]);
+   const rows=[...(x===75?[short]:[]),...(x>=75&&x<=(w===long?90:75)?[w]:[]),...(x===90?extra:[])];
+   bytes+=JSON.stringify(rows).length;
+   if(cancel&&x===90)active=false;
+   return rows;
+  },{limit,active:()=>active});
+  return {status:result.status,detail:result.detail,calls,bytes,points:result.points};
+ };
+ return {stable:await run(near),far:await run(long),restored:await run(long,[hidden]),cap:await run(long,[],8),missing:await run(long,[],48,['22_90']),cancel:await run(long,[],48,[],true)};
+});
+  assert.equal(earlyAmbiguity.stable.status,'attachment-ambiguous');
+  assert.equal(earlyAmbiguity.stable.calls.length,8);
+  assert.ok(earlyAmbiguity.stable.bytes<2000);
+  assert.equal(earlyAmbiguity.far.status,'attachment-ambiguous');
+  assert.equal(earlyAmbiguity.far.calls[8],'22_90');
+  assert.equal(earlyAmbiguity.far.calls.length,9);
+  assert.equal(earlyAmbiguity.restored.status,'ok');
+  assert.equal(earlyAmbiguity.restored.calls[8],'22_90');
+  assert.ok(earlyAmbiguity.restored.points.every(p=>Math.abs(p[0]-22.7001)<1e-9));
+  assert.equal(earlyAmbiguity.cap.detail,'grade-incidence-incomplete');
+  assert.equal(earlyAmbiguity.cap.calls.length,8);
+  assert.equal(earlyAmbiguity.missing.detail,'grade-incidence-incomplete');
+  assert.equal(earlyAmbiguity.cancel.status,'cancelled');
+  console.log('PASS deterministic endpoint ambiguity stops bounded loading only after raw grade incidence is complete');
   const expanded=await p.evaluate(async({main,stations})=>{
    const keys=['22_75',...Array.from({length:8},(_,i)=>'22_'+(76+i))];let calls=[];
    const r=await AtlasTopology.loadRoute({cells:keys},...stations,async k=>{calls.push(k);return k==='22_75'?[main[0]]:k==='22_83'?main.slice(1):[]});
