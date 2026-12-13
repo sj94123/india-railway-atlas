@@ -2,6 +2,10 @@
 import json, pathlib, math
 root=pathlib.Path("data")
 manifest=json.loads((root/"manifest.json").read_text())
+# This legacy builder deduplicates by way ID and projects tags. Never overwrite
+# a versioned topology overview; use tools/topology_snapshot.py for v2.
+if manifest.get("topologySchemaVersion", 1) != 1:
+    raise SystemExit("Legacy overview builder refuses non-legacy topology; use tools/topology_snapshot.py")
 seen=set()
 out=[]
 def simplify(p,tol=.004):

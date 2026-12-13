@@ -100,7 +100,11 @@ async function main(){
    report.pairs.push({pair:label,stationIds:[String(x.id),String(y.id)],selected:[edgeA,edgeB],km:f.km,reverseKm:r.km,tiles:[f.loaded,r.loaded],unknownGauge,unknownNetwork:true,steps:fe.length,edgeDigest:digest(fe),reverseEdgeDigest:digest(re),geometryDigest:digest(f.points),reverseGeometryDigest:digest(r.points)});
    console.log(label+' selected both directions; '+f.km.toFixed(3)+' km, '+fe.length+' source edges');
   }
+  // A different route on the same source requires explicit review, even if its distance is close.
+  assert.equal(Object.keys(oracle.reviewedReport.paths).length,report.pairs.length,'reviewed path coverage');
+  for(const p of report.pairs){const expected=oracle.reviewedReport.paths[p.pair];assert(expected,'missing reviewed path '+p.pair);for(const field of ['steps','edgeDigest','reverseEdgeDigest','geometryDigest','reverseGeometryDigest'])assert.equal(p[field],expected[field],p.pair+' '+field+' differs from reviewed #63/#64 path');}
   report.reportSha256=digest(report);
+  if(report.engineBlob===oracle.engineBlob)assert.equal(report.reportSha256,oracle.reviewedReport.reportSha256,'same-engine historical report changed');
   console.log(JSON.stringify(report,null,2));
  }finally{fs.rmSync(dir,{recursive:true,force:true});}
 }

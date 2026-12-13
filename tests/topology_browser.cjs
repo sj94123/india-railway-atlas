@@ -10,16 +10,22 @@ const station=(p,ref)=>({id:p[0],osm_type:'node',lat:p[1],lon:p[2],tags:{railway
  const errors=[];p.on('pageerror',e=>errors.push(e.message));
  const stations=[station(a,'G'),station(d,'JBP')];
  const main=[way(10,[a,b]),way(11,[b,c],{service:'crossover'}),way(12,[c,d])];
- let rows=main;
+ const lifecycleRows=[way(31,[[301,22.705,75.85],[302,22.705,75.86]],{disused:'yes',tracks:'2'}),way(32,[[303,22.706,75.85],[304,22.706,75.86]],{construction:'rail',tracks:'3'}),way(33,[[305,22.707,75.85],[306,22.707,75.86]],{proposed:'rail',tracks:'2'})];
+ let rows=[...main,...lifecycleRows];
  try{
   await p.route('**/data/**',r=>{
    const file=new URL(r.request().url()).pathname.split('/').pop();
-   const data=file==='manifest.json'?{topologySchemaVersion:2,fixture:true,prototype:true,generated:'2026-01-01',stations:2,cells:['22_75']}:file==='stations.json'?stations:file==='overview.json'?main.map(w=>({...w,geometry:w.geometry.map(q=>[q.lat,q.lon])})):file==='22_75.json'?rows:null;
+   const data=file==='manifest.json'?{topologySchemaVersion:2,fixture:true,prototype:true,generated:'2026-01-01',stations:2,cells:['22_75']}:file==='stations.json'?stations:file==='overview.json'?[...main,...lifecycleRows].map(w=>({...w,geometry:w.geometry.map(q=>[q.lat,q.lon])})):file==='22_75.json'?rows:null;
    return data===null?r.abort():r.fulfill({contentType:'application/json',body:JSON.stringify(data)});
   });
   await p.goto(process.env.ATLAS_URL,{waitUntil:'domcontentloaded'});
   await p.waitForFunction(()=>document.querySelector('#mapstatus').textContent.includes('All India'));
   assert.match(await p.locator('#freshness').innerText(),/SYNTHETIC FIXTURE/);
+  assert.doesNotMatch(await p.locator('#legend').innerText(),/Legacy overview/);
+  const actualOverview=await p.evaluate(()=>overview.getLayers().map(l=>({color:l.options.color,dash:l.options.dashArray||null,weight:l.options.weight})));for(const [color,dash] of [['#8a8a8a',null],['#d43b23','8 5'],['#8d42a1','2 6']])assert.ok(actualOverview.some(s=>s.color===color&&s.dash===dash&&s.weight===1.5),JSON.stringify(actualOverview));
+  await p.evaluate(()=>map.setView([22.705,75.855],13,{animate:false}));await p.waitForFunction(()=>$('mapstatus').textContent.includes('hosted OSM data'));
+  const localLifecycle=await p.evaluate(()=>data.filter(w=>[31,32,33].includes(w.id)).sort((a,b)=>a.id-b.id).map(w=>({id:w.id,state:visualSymbol(w).state,color:visualSymbol(w).c,dash:visualSymbol(w).dash,tagged:visualSymbol(w).tagged})));assert.deepEqual(localLifecycle,[{id:31,state:'disused',color:'#8a8a8a',dash:null,tagged:null},{id:32,state:'construction',color:'#d43b23',dash:'8 5',tagged:null},{id:33,state:'proposed',color:'#8d42a1',dash:'2 6',tagged:null}]);
+  console.log('PASS v2 overview and local lifecycle styling from same fixture source rows');
   await p.locator('#routeFrom').fill('G');await p.locator('#routeTo').fill('JBP');await p.locator('#routeForm button.primary').click();
   await p.waitForFunction(()=>document.querySelector('#routeStatus').textContent.includes('km mapped path'));
   const path=await p.evaluate(()=>routeLayer.getLayers()[0].getLatLngs().map(q=>[q.lat,q.lng]));

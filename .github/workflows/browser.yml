@@ -72,6 +72,7 @@ jobs:
           python tests/test_extract_topology.py -v
       - name: Pinned baseline railway coverage and synthetic comparison
         run: |
+          python tests/test_overview_guard.py -v
           python tests/test_railway_coverage.py -v
           git fetch --no-tags --depth=1 origin 7a6e8504d40702ac2afa7b52cb787f3681dac608
           python tests/test_stage_resources.py -v
