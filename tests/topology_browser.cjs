@@ -86,6 +86,48 @@ const station=(p,ref)=>({id:p[0],osm_type:'node',lat:p[1],lon:p[2],tags:{railway
   assert.equal(gradeCases.clean.status,'ok');assert.ok(gradeCases.clean.gradeConflicts.edges.includes('206:0:0'));
   assert.equal(gradeCases.section.status,'ok');assert.equal(gradeCases.section.edgeId,'201:0:0');
   console.log('PASS grade transitions (six provenance-bound real runs; synthetic anchors), conflict isolation and clicked-edge section');
+  // Lead #7671417630: complete runs can arrive before all incidences at a far node.
+  const incidence=await p.evaluate(async()=>{
+ const make=(id,pts,tags={})=>({id,run:0,tags:{railway:'rail',gauge:'1676',network:'IR',...tags},geometry:pts.map((p,i)=>({nodeId:String(p[0]),lat:p[1],lon:p[2],vertexIndex:i}))});
+ const station=p=>({id:String(p[0]),osm_type:'node',lat:p[1],lon:p[2],tags:{network:'IR',gauge:'1676'}});
+ const a=[1,20.1,70.1],b=[2,24.1,75.1],c=[3,20.1,80.1],d=[4,24.2,75.2];
+ const bridge=make(1,[a,b],{bridge:'yes',layer:'1'}),tunnel=make(2,[b,c],{tunnel:'yes',layer:'-1'}),extra=make(3,[b,d]);
+ const index=rows=>{const tiles={};for(const w of rows){
+  const ys=w.geometry.map(p=>p.lat),xs=w.geometry.map(p=>p.lon);
+  for(let y=Math.floor(Math.min(...ys));y<=Math.floor(Math.max(...ys));y++)for(let x=Math.floor(Math.min(...xs));x<=Math.floor(Math.max(...xs));x++)(tiles[y+'_'+x]??=[]).push(w);
+ }return tiles;};
+ const run=async(rows,options={},drop=[])=>{const tiles=index(rows),calls=[];let active=true;
+  const result=await AtlasTopology.loadRoute({cells:Object.keys(tiles).filter(k=>!drop.includes(k))},station(a),station(c),async k=>{calls.push(k);if(options.cancel&&k==='24_75')active=false;return tiles[k];},{limit:options.limit??48,active:()=>active});
+  return {result,calls};
+ };
+ const negative=await run([bridge,tunnel,extra]),positive=await run([bridge,tunnel]),bounded=await run([bridge,tunnel],{limit:8}),missing=await run([bridge,tunnel],{},['24_75']),cancelled=await run([bridge,tunnel],{cancel:true});
+ const x=[11,22.99,75.99],y=[12,23,76],z=[13,23.01,75.99],q=[14,23.02,76.01];
+ const l=make(11,[x,y],{bridge:'yes',layer:'1'}),r=make(12,[y,z],{tunnel:'yes',layer:'-1'}),e=make(13,[y,q]);
+ const point={lat:22.995,lon:75.995},tiles=index([l,r]),badTiles=index([l,r,e]);
+ const section=await AtlasTopology.loadSection({cells:Object.keys(tiles)},[station(x),station(z)],l,point,async k=>tiles[k]);
+ const badSection=await AtlasTopology.loadSection({cells:Object.keys(badTiles)},[station(x),station(z)],l,point,async k=>badTiles[k]);
+ const missingSection=await AtlasTopology.loadSection({cells:Object.keys(tiles).filter(k=>k!=='23_76')},[station(x),station(z)],l,point,async k=>tiles[k]);
+ return {negative,positive,bounded,missing,cancelled,section,badSection,missingSection};
+});
+  assert.notEqual(incidence.negative.result.status,'ok');
+  assert.ok(incidence.negative.calls.includes('24_75'));
+  assert.ok(incidence.negative.result.gradeConflicts.nodes.includes('2'));
+  assert.equal(incidence.positive.result.status,'ok');
+  assert.equal(incidence.positive.calls[8],'24_75');
+  assert.equal(incidence.positive.calls.length,9);
+  assert.equal(incidence.bounded.result.status,'incomplete');
+  assert.equal(incidence.bounded.result.detail,'grade-incidence-incomplete');
+  assert.equal(incidence.bounded.calls.length,8);
+  assert.equal(incidence.missing.result.status,'incomplete');
+  assert.equal(incidence.missing.result.detail,'grade-incidence-incomplete');
+  assert.equal(incidence.cancelled.result.status,'cancelled');
+  assert.equal(incidence.section.status,'ok');
+  assert.equal(incidence.section.edgeId,'11:0:0');
+  assert.notEqual(incidence.badSection.status,'ok');
+  assert.ok(incidence.badSection.gradeConflicts.nodes.includes('12'));
+  assert.equal(incidence.missingSection.status,'incomplete');
+  assert.equal(incidence.missingSection.detail,'grade-incidence-incomplete');
+  console.log('PASS bounded grade incidence: delayed third way, complete two-way, cap, missing cell, cancellation and section boundary');
   const expanded=await p.evaluate(async({main,stations})=>{
    const keys=['22_75',...Array.from({length:8},(_,i)=>'22_'+(76+i))];let calls=[];
    const r=await AtlasTopology.loadRoute({cells:keys},...stations,async k=>{calls.push(k);return k==='22_75'?[main[0]]:k==='22_83'?main.slice(1):[]});

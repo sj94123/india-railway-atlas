@@ -39,7 +39,7 @@ function unique(rows){
  return [...seen.values()].map(x=>x.w);
 }
 function build(rows){
- const nodes=new Map(),adj=new Map(),segments=[],grade=new Map(),badWays=new Set(),badNodes=new Set(),badEdges=[];
+ const nodes=new Map(),adj=new Map(),segments=[],grade=new Map(),badWays=new Set(),badNodes=new Set(),badEdges=[],gradeTransitions=new Set();
  const operational=[];
  const link=(u,e)=>{if(!adj.has(u))adj.set(u,[]);adj.get(u).push(e);};
  for(const w of unique(rows)){
@@ -77,7 +77,7 @@ function build(rows){
    if(xs.length!==2||!xs.every(x=>x.terminal&&!badWays.has(key(x.w)))||xs[0].w.id===xs[1].w.id)continue;
    const a=gauges(xs[0].w.tags.gauge),b=gauges(xs[1].w.tags.gauge);
    if(a.length&&b.length&&!a.some(g=>b.includes(g)))continue;
-   badNodes.delete(n);
+   badNodes.delete(n);gradeTransitions.add(n);
   }
  }
  for(const w of operational){
@@ -90,7 +90,7 @@ function build(rows){
    segments.push(e);link(u,{...e,to:v});link(v,{...e,to:u});
   }
  }
- return {nodes,adj,segments,gradeConflicts:{nodes:[...badNodes].sort(),ways:[...badWays].sort(),edges:badEdges.sort()}};
+ return {nodes,adj,segments,gradeTransitions,gradeConflicts:{nodes:[...badNodes].sort(),ways:[...badWays].sort(),edges:badEdges.sort()}};
 }
 function projection(s,e){
  const c=Math.cos(s.lat*Math.PI/180),x=(e.q.lon-e.p.lon)*c,y=e.q.lat-e.p.lat;
@@ -150,10 +150,35 @@ function routeGraph(graph,a,b){
   }
  }
  if(!final||final.d<=0)return {status:'no-path'};
- const points=[],ways=[];let unknown=false,k=final.k;
- while(k){const s=states.get(k),p=nodes.get(s.n);points.push([p.lat,p.lon]);const step=prev.get(k);if(!step)break;if(!step.e.connector){ways.push(step.e.w);if(!step.e.gs.length)unknown=true;}k=step.prior;}
+ const points=[],ways=[],usedNodes=new Set();let unknown=false,k=final.k;
+ for(const c of [ac,bc])if(c.e){usedNodes.add(c.e.u);usedNodes.add(c.e.v);}
+ while(k){const s=states.get(k),p=nodes.get(s.n);points.push([p.lat,p.lon]);usedNodes.add(s.n);const step=prev.get(k);if(!step)break;if(!step.e.connector){ways.push(step.e.w);if(!step.e.gs.length)unknown=true;}k=step.prior;}
  points.reverse();ways.reverse();
- return {status:'ok',points:points.filter((p,i)=>!i||p[0]!==points[i-1][0]||p[1]!==points[i-1][1]),km:final.d/1000,ways,gauge:final.g,unknownGauge:unknown,unknownNetwork:ways.some(w=>networkScope(w.tags).scope==='unknown')||[a,b].some(s=>networkScope(s.tags).scope==='unknown'),attachments:[ac,bc].map(c=>({mode:c.mode,metres:c.d}))};
+ return {status:'ok',points:points.filter((p,i)=>!i||p[0]!==points[i-1][0]||p[1]!==points[i-1][1]),km:final.d/1000,ways,gradeTransitions:usedTransitions(graph,usedNodes),gauge:final.g,unknownGauge:unknown,unknownNetwork:ways.some(w=>networkScope(w.tags).scope==='unknown')||[a,b].some(s=>networkScope(s.tags).scope==='unknown'),attachments:[ac,bc].map(c=>({mode:c.mode,metres:c.d}))};
+}
+// Full-run bbox indexing includes floor(lat),floor(lon) for every incident
+// run. Also load any indexed lower-side neighbors at integer boundaries.
+function usedTransitions(graph,ids){
+ return [...new Set(ids)].filter(n=>graph.gradeTransitions.has(n)).map(n=>graph.nodes.get(n));
+}
+function transitionEvidence(result,available,loaded){
+ const missing=new Set();let invalid=false;
+ for(const p of result.gradeTransitions||[]){
+  const y=Math.floor(p.lat),x=Math.floor(p.lon);
+  if(!available.has(y+'_'+x))invalid=true;
+  for(const yy of p.lat===y?[y-1,y]:[y])for(const xx of p.lon===x?[x-1,x]:[x]){
+   const k=yy+'_'+xx;if(available.has(k)&&!loaded.has(k))missing.add(k);
+  }
+ }
+ return {invalid,missing:[...missing].sort()};
+}
+async function addTiles(batch,rows,loaded,fetchTile,active){
+ if(!active())return false;
+ const chunks=await Promise.all(batch.map(fetchTile));
+ if(!active())return false;
+ for(const chunk of chunks){if(!Array.isArray(chunk))throw Error('Invalid topology tile');rows.push(...chunk);}
+ for(const k of batch)loaded.add(k);
+ return true;
 }
 // A tile stores every complete run whose bounding box intersects it. Every
 // available tile intersecting the 500 m attachment envelope must be loaded
@@ -179,21 +204,28 @@ function tilePlan(cells,a,b){
 }
 async function loadRoute(manifest,a,b,fetchTile,{limit=48,active=()=>true}={}){
  const {ordered,required}=tilePlan(manifest.cells,a,b);
- const rows=[];let loaded=0,result={status:'no-path'};
- // Load at most eight tiles at a time; stop after first connected bounded path
- // only after both endpoint attachment neighborhoods are complete.
- while(loaded<ordered.length&&loaded<limit){
+ const rows=[],loaded=new Set(),available=new Set(ordered);
+ const meta=()=>({loaded:loaded.size,total:ordered.length,bounded:loaded.size<ordered.length,endpointTiles:required});
+ let result={status:'no-path'},priority=[];
+ // Rebuild after fetching evidence: a third incidence can invalidate a path.
+ while(true){
   if(!active())return {status:'cancelled'};
-  const batch=ordered.slice(loaded,Math.min(loaded+8,limit));
-  const chunks=await Promise.all(batch.map(fetchTile));
-  if(!active())return {status:'cancelled'};
-  for(const chunk of chunks){if(!Array.isArray(chunk))throw Error('Invalid topology tile');rows.push(...chunk);}
-  loaded+=batch.length;
-  if(loaded<required)continue;
-  result=route(rows,a,b);
-  if(result.status==='ok')return {...result,loaded,total:ordered.length,bounded:loaded<ordered.length,endpointTiles:required};
+  const endpointsComplete=ordered.slice(0,required).every(k=>loaded.has(k));
+  if(endpointsComplete&&loaded.size){
+   result=route(rows,a,b);
+   if(result.status==='ok'){
+    const evidence=transitionEvidence(result,available,loaded);
+    if(evidence.invalid||evidence.missing.length>limit-loaded.size)
+     return {status:'incomplete',detail:'grade-incidence-incomplete',gradeConflicts:result.gradeConflicts,...meta()};
+    if(!evidence.missing.length)return {...result,...meta()};
+    priority=evidence.missing;
+   }else priority=[];
+  }
+  if(loaded.size>=limit||loaded.size>=ordered.length)
+   return {...result,status:loaded.size<ordered.length?'incomplete':result.status,detail:!endpointsComplete?'endpoint-neighborhood-incomplete':result.status,...meta()};
+  const batch=(priority.length?priority:ordered.filter(k=>!loaded.has(k))).slice(0,Math.min(8,limit-loaded.size));
+  if(!await addTiles(batch,rows,loaded,fetchTile,active))return {status:'cancelled'};
  }
- return {...result,status:loaded<ordered.length?'incomplete':result.status,detail:loaded<required?'endpoint-neighborhood-incomplete':result.status,loaded,total:ordered.length,bounded:loaded<ordered.length,endpointTiles:required};
 }
 
 /* A section must contain exactly the clicked run edge. Search both sides with
@@ -266,7 +298,7 @@ function sectionGraph(graph,stations,clicked,point){
   const ns=new Set(left.ns),es=new Set(left.es.map(e=>e.id));
   if(String(left.s.id)===String(right.s.id)||right.ns.some(n=>ns.has(n))||right.es.some(e=>es.has(e.id))){failure='overlapping-approaches';continue;}
   const used=[...left.es,edge,...right.es],points=[...left.points.slice().reverse(),...right.points].map(p=>[p.lat,p.lon]);
-  results.push({status:'ok',a:left.s,b:right.s,points,km:(left.d+edge.d+right.d)/1000,edgeId:edge.id,gauge:g,unknownGauge:used.some(e=>!e.gs.length),unknownNetwork:used.some(e=>networkScope(e.w.tags).scope==='unknown')||[left.s,right.s].some(s=>networkScope(s.tags).scope==='unknown'),attachments:[left.mode,right.mode],signature:JSON.stringify([String(left.s.id),String(right.s.id),points,used.map(e=>e.id)])});
+  results.push({status:'ok',a:left.s,b:right.s,points,km:(left.d+edge.d+right.d)/1000,edgeId:edge.id,gradeTransitions:usedTransitions(graph,used.flatMap(e=>[e.u,e.v])),gauge:g,unknownGauge:used.some(e=>!e.gs.length),unknownNetwork:used.some(e=>networkScope(e.w.tags).scope==='unknown')||[left.s,right.s].some(s=>networkScope(s.tags).scope==='unknown'),attachments:[left.mode,right.mode],signature:JSON.stringify([String(left.s.id),String(right.s.id),points,used.map(e=>e.id)])});
  }
  if(!results.length)return {status:failure};
  results.sort((a,b)=>a.km-b.km);
@@ -279,14 +311,20 @@ async function loadSection(manifest,stations,clicked,point,fetchTile,{active=()=
  const dy=.325,dx=dy/Math.max(.000001,Math.cos(Math.min(89.9999,Math.abs(point.lat)+dy)*Math.PI/180));
  const cells=[...new Set(manifest.cells)].filter(k=>{const [y,x]=k.split('_').map(Number);return y>=Math.floor(point.lat-dy)&&y<=Math.floor(point.lat+dy)&&x>=Math.floor(point.lon-dx)&&x<=Math.floor(point.lon+dx);});
  if(cells.length>limit||!cells.length)return {status:'incomplete'};
- const rows=[];
- for(let i=0;i<cells.length;i+=8){
+ const rows=[],loaded=new Set(),available=new Set(manifest.cells);
+ for(let i=0;i<cells.length;i+=8)
+  if(!await addTiles(cells.slice(i,i+8),rows,loaded,fetchTile,active))return {status:'cancelled'};
+ while(true){
   if(!active())return {status:'cancelled'};
-  const chunks=await Promise.all(cells.slice(i,i+8).map(fetchTile));
-  if(!active())return {status:'cancelled'};
-  for(const chunk of chunks){if(!Array.isArray(chunk))throw Error('Invalid topology tile');rows.push(...chunk);}
+  const result=section(rows,stations,clicked,point);
+  if(result.status!=='ok')return {...result,loaded:loaded.size};
+  const evidence=transitionEvidence(result,available,loaded);
+  if(evidence.invalid||evidence.missing.length>limit-loaded.size)
+   return {status:'incomplete',detail:'grade-incidence-incomplete',gradeConflicts:result.gradeConflicts,loaded:loaded.size};
+  if(!evidence.missing.length)return {...result,loaded:loaded.size};
+  for(let i=0;i<evidence.missing.length;i+=8)
+   if(!await addTiles(evidence.missing.slice(i,i+8),rows,loaded,fetchTile,active))return {status:'cancelled'};
  }
- return {...section(rows,stations,clicked,point),loaded:cells.length};
 }
 return {key,unique,build,route,loadRoute,tilePlan,networkScope,section,loadSection};
 })();
