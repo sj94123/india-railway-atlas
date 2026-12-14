@@ -6,7 +6,7 @@ import tempfile
 import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
-from promotion_preflight import flat_files, names, plan, revisions, verify_overview
+from promotion_preflight import check_plan_binding, flat_files, names, plan, revisions, verify_overview
 
 
 class PreflightTest(unittest.TestCase):
@@ -54,6 +54,15 @@ class PreflightTest(unittest.TestCase):
         self.assertEqual(rows["data/way-audit.json"]["operation"], "add")
         self.assertTrue(all(r["path"].startswith("data/") for r in rows.values()))
         self.assertEqual(revisions(self.repo, self.base, self.candidate, self.base), (self.candidate, []))
+
+    def test_plan_binding_rejects_changed_bytes(self):
+        operations = plan(self.repo, self.base, self.new)
+        binding = {"files": {"snapshot/" + r["path"][5:]: {"sha256": r["newSha256"]}
+                             for r in operations if r["newSha256"] is not None}}
+        check_plan_binding(operations, binding)
+        binding["files"]["snapshot/manifest.json"]["sha256"] = "0" * 64
+        with self.assertRaises(ValueError):
+            check_plan_binding(operations, binding)
 
     def test_fixture_path_and_extra_file_rejected(self):
         for cells in [[], ["../evil"], ["10_75", "10_75"]]:

@@ -1,10 +1,12 @@
 """Read-only promotion planning for a reviewed, still-prototype v2 bundle."""
 import argparse
+from contextlib import redirect_stdout
 import hashlib
 import json
 from pathlib import Path
 import re
 import subprocess
+import sys
 
 REV = re.compile(r"[0-9a-f]{40}")
 CELL = re.compile(r"[0-9]+_[0-9]+")
@@ -109,6 +111,12 @@ def plan(repo, latest, snapshot):
             for n in sorted(old | new)]
 
 
+def check_plan_binding(operations, binding):
+    planned = {r["path"][5:]: r["newSha256"] for r in operations if r["newSha256"] is not None}
+    expected = {name[9:]: info["sha256"] for name, info in binding["files"].items() if name.startswith("snapshot/")}
+    require(planned == expected, "planned snapshot differs from reviewed binding")
+
+
 def verify_overview(snapshot, build_overview):
     manifest = load(snapshot / "manifest.json")
     records = {}
@@ -136,12 +144,14 @@ def main():
     from stage_resources import bundle_bytes
     from stage_candidate import verify_bundle, baseline_hashes, PINNED_BASELINE
     from topology_snapshot import build_overview
-    bundle_bytes(bundle)
+    with redirect_stdout(sys.stderr):
+        bundle_bytes(bundle)
     binding = verify_bundle(bundle, args.binding_sha256, revision=args.candidate, baseline_revision=PINNED_BASELINE)
     require(baseline_hashes(repo, repo / "data", PINNED_BASELINE) == binding["baselineSha256"],
             "pinned baseline bytes mismatch")
     snapshot = bundle / "snapshot"
     operations = plan(repo, args.latest_main, snapshot)
+    check_plan_binding(operations, binding)
     verify_overview(snapshot, build_overview)
     # Check again after reading. This is local tracking-ref validation, not a remote lease.
     require(revisions(repo, args.reviewed_main, args.candidate, args.latest_main) == (head, drift),
