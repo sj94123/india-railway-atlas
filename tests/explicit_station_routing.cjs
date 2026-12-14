@@ -27,6 +27,9 @@ for(const mutate of [
  m=>m.stationAssociationClaims.stations[100].claims[0].stopMembers[0].location=[78,22],
  m=>m.stationRoutingIncidence.nodes[2].push({wayId:99,nodeIndex:0,previousNode:null,nextNode:7,tags:{...tags}}),
  m=>m.stationRoutingIncidence.nodes[2][0].tags.oneway='yes',
+ m=>m.stationAssociationClaims.stations[100].claims[0].stopMembers[0].tags.operator='Suburban Railway',
+ m=>m.stationAssociationClaims.stations[100].claims[0].stopMembers[0].tags.bridge='yes',
+ m=>m.stationAssociationClaims.stations[100].claims[0].stopMembers[0].tags.gauge='invalid',
  m=>m.stationRoutingIncidence.filteredInputSha256='c'.repeat(64)
 ]){const m=copy(manifest);mutate(m);assert.equal(run(m).status,'attachment-unresolved');}
 const no=copy(manifest);delete no.stationAssociationClaims.stations[100];
@@ -34,6 +37,9 @@ const legacy=topology.route([w],a,b);assert.equal(legacy.status,'ok');
 async function loaders(){
  const fetch=async()=>[w];
  const pass=await topology.loadRoute(manifest,a,b,fetch);assert.equal(pass.status,'ok');
+ const tap={lat:22,lon:77.003};
+ const section=await topology.loadSection(manifest,[a,b],w,tap,fetch);assert.equal(section.status,'ok');assert.ok(section.attachments.every(x=>x==='OSM explicit stop-area node (not official)'));
+ const blocked=await topology.loadSection(no,[a,b],w,tap,fetch);assert.notEqual(blocked.status,'ok');
  const unresolved=await topology.loadRoute(no,a,b,fetch);assert.equal(unresolved.status,'attachment-unresolved');
  const options=await topology.loadAnchorChoices(no,a,b,fetch);assert.equal(options.choices[0].status,'attachment-unresolved');assert.ok(options.choices[0].candidates.length);
  const selected=await topology.loadRoute(no,a,b,fetch,{selections:[options.choices[0].candidates[0].selection,null]});assert.equal(selected.status,'ok');assert.equal(selected.attachments[0].mode,'provisional user-selected track');

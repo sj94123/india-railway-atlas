@@ -172,6 +172,14 @@ class Candidate(unittest.TestCase):
             replace(root/"filter-evidence.json",filter_evidence)
             binding["files"]=inventory(root);replace(path,binding)
             verify_bundle(root,digest(path),revision=rev,baseline_revision=base_rev)
+            # Even if all affected bundle hashes are rebound, altered raw tags
+            # must not contradict emitted graph metadata.
+            bad_incidence = copy.deepcopy(incidence)
+            bad_incidence["report"]["nodes"]["1"][0]["tags"]["railway"] = "construction"
+            replace(root/"raw-stop-incidence.json",bad_incidence)
+            binding["files"]=inventory(root);replace(path,binding)
+            with self.assertRaisesRegex(ValueError,"classification tag mismatch"):
+                verify_bundle(root,digest(path),revision=rev,baseline_revision=base_rev)
             bad_incidence = copy.deepcopy(incidence)
             bad_incidence["reconciliation"]["automaticAnchorsEstablished"] = 1
             replace(root/"raw-stop-incidence.json",bad_incidence)

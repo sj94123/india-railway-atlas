@@ -188,7 +188,7 @@ function attachment(graph,s){
   const claims=m.stationAssociationClaims,inc=m.stationRoutingIncidence;
   if(claims?.schemaVersion!==1||inc?.schemaVersion!==1||
      !/^[a-f0-9]{64}$/.test(claims.sourceSha256||'')||
-     claims.sourceSha256!==inc.sourceSha256||claims.filteredInputSha256!==inc.filteredInputSha256||
+     claims.sourceSha256!==inc.sourceSha256||!/^[a-f0-9]{64}$/.test(inc.filteredInputSha256||'')||claims.filteredInputSha256!==inc.filteredInputSha256||
      inc.filteredInputSha256!==m.inputEvidence?.filteredInputSha256)return unresolved();
   const row=claims.stations?.[String(s.id)];
   if(row?.status!=='explicit-claim-pending-incidence'||row.claims?.length!==1||
@@ -199,7 +199,7 @@ function attachment(graph,s){
      !['','station'].includes(member.role)||stop.role!=='stop'||
      !explicitScope(s.tags)||!explicitScope(member.tags)||
      networkScope(s.tags).scope!==networkScope(member.tags).scope||
-     networkScope(stop.tags).blocked||directional(stop.tags))return unresolved();
+     networkScope(stop.tags).blocked||directional(stop.tags)||directional(member.tags)||directional(s.tags))return unresolved();
   const id=stop.nodeId,p=graph.nodes.get(id),edges=graph.adj.get(id)||[],raw=inc.nodes?.[id];
   if(!p||!edges.length||!Array.isArray(raw)||!raw.length||
      !Number.isFinite(s.lat)||!Number.isFinite(s.lon)||metres(s,p)>500||
@@ -211,9 +211,10 @@ function attachment(graph,s){
   if(gauge.length!==1||sg.length&&!sg.includes(gauge[0])||
      !edges.every(e=>e.gs.length===1&&e.gs[0]===gauge[0]&&networkScope(e.w.tags).scope===scope&&
        grade(e)===grade(edges[0])&&!directional(e.w.tags)))return unresolved();
-  for(const t of [stop.tags,member.tags]){
-   const g=gauges(t?.gauge);
-   if(g.length&&!g.includes(gauge[0]))return unresolved();
+  for(const t of [stop.tags,member.tags,s.tags]){
+   const g=gauges(t?.gauge),ns=networkScope(t).scope;
+   if((t?.gauge!==undefined&&!g.includes(gauge[0]))||(ns!=='unknown'&&ns!==scope)||
+      ['bridge','tunnel','layer'].some(k=>t?.[k]!==undefined&&String(t[k])!==String(edges[0].w.tags[k]??'')))return unresolved();
   }
   // Every rail-like raw incidence must match an actual eligible graph edge,
   // including exact way/vertex/neighbor and classification. Unknown, excluded,
