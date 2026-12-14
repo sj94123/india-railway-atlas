@@ -1,6 +1,7 @@
 """Offline v2 release candidate verification; never publishes or changes a ref."""
 import hashlib
 import json
+import math
 import re
 import stat
 import subprocess
@@ -10,10 +11,12 @@ from pathlib import Path
 
 CAP = 200 * 1024**2
 REPO = 'sj94123/india-railway-atlas'
-CANDIDATE = '7b5f050db23a4587cd58c41e522631df961badff'
+CANDIDATE = '49ad193e11c2a82efcd842cd0972e46a1aed8153'
 BASELINE = '7a6e8504d40702ac2afa7b52cb787f3681dac608'
 BRANCH = 'dev-raw-stop-incidence'
 WORKFLOW = 449696118
+# Historical sample identities only, not current station ownership or distances.
+FRESH_PAIRS = [["INDB","DWX","560706957","664210317"],["DWX","UJN","664210317","664194936"],["DWX","MKC","664210317","664256999"],["RTM","NAD","747164567","osm-way-1363299986"],["BPL","BSL","12088458538","2669107246"],["NDLS","GZB","6131069513","6354716753"],["NDLS","MMCT","6131069513","2630075008"],["NZM","CSMT","1988585233","12176277888"],["HWH","GHY","3321321335","2669094329"],["BRC","ST","2669085037","414782961"],["ST","BVI","414782961","3347009325"],["JL","NK","606355995","794350354"]]
 ROOT_FILES = {'candidate-binding.json', 'provider.md5', 'filter-evidence.json',
               'source-validation.json', 'coverage.json', 'raw-stop-incidence.json'}
 SNAPSHOT = re.compile(r'snapshot/(?:manifest|stations|station-audit|way-audit|overview|[0-9]+_[0-9]+)\.json')
@@ -132,6 +135,43 @@ def check_report(report, policy, binding, binding_sha, engine_sha):
             'both actual UI flows required')
 
 
+def check_fresh_report(raw, reviewed, binding):
+    """Cross-check retained machine output; this is not an oracle verdict producer."""
+    require(raw['status'] == 'review-required-not-accepted'
+            and raw['candidateCommit'] == reviewed['candidateCommit'] == CANDIDATE
+            and raw['source'] == binding['source']
+            and raw['bindingSha256'] == reviewed['bindingSha256']
+            and raw['engineSha256'] == reviewed['engineSha256']
+            and raw['stationDenominator'] == reviewed['stationDenominator']
+            and raw['coverage'] == reviewed['coverage'], 'fresh machine report mismatch')
+    pairs = raw['pairs']
+    require(type(pairs) is list and len(pairs) == len(FRESH_PAIRS),
+            'incomplete historical comparison sample')
+    successes = 0
+    for row, expected in zip(pairs, FRESH_PAIRS):
+        require([row['a'], row['b'], *row['stationIds']] == expected,
+                'wrong or reordered historical sample identity')
+        if 'automatic' not in row:
+            require(row.get('status') in ('historical-identity-missing', 'historical-identity-changed'),
+                    'missing directional results')
+            continue
+        directions = row['automatic']
+        require(type(directions) is list and len(directions) == 2, 'both directions required')
+        for result in directions:
+            require(type(result['status']) is str and bool(result['status']), 'invalid route status')
+            if result['status'] == 'ok':
+                km, loaded, points = result['km'], result['loaded'], result['pointCount']
+                require(type(km) in (int, float) and math.isfinite(km) and km > 0
+                        and type(loaded) is int and 0 < loaded <= 48
+                        and type(points) is int and points > 1, 'invalid automatic route evidence')
+                successes += 1
+    require(type(raw['automaticDirectionalSuccesses']) is int
+            and raw['automaticDirectionalSuccesses'] == successes
+            and reviewed['automaticDirectionalSuccesses'] == successes,
+            'automatic route count not supported by directional samples')
+    return successes
+
+
 def check_transform(staged, proposed, binding, post_manifest_sha):
     staged, proposed = Path(staged), Path(proposed)
     original = read(staged / 'manifest.json')
@@ -155,7 +195,7 @@ def check_transform(staged, proposed, binding, post_manifest_sha):
 
 
 def verify_release(bundle, proposed, report_path, policy_path, review_path, review_sha,
-                   *, engine_path, filtered_input, baseline):
+                   *, engine_path, filtered_input, baseline, fresh_report_path):
     """Require a separately reviewed digest; do not infer approval from CI success."""
     from stage_candidate import verify_bundle
     from topology_snapshot import validate
@@ -170,6 +210,8 @@ def verify_release(bundle, proposed, report_path, policy_path, review_path, revi
     require(report['stationDenominator'] == manifest['stations'], 'actual station denominator mismatch')
     require(digest(engine_path) == review['engineSha256'], 'engine digest mismatch')
     check_report(report, policy, binding, review['bindingSha256'], review['engineSha256'])
+    raw = checked_json(fresh_report_path, review['freshReportSha256'])
+    check_fresh_report(raw, report, binding)
     validate(Path(bundle) / 'snapshot', allow_prototype=True, filtered_input=filtered_input,
              baseline=baseline, baseline_commit=BASELINE)
     return check_transform(Path(bundle) / 'snapshot', proposed, binding, review['postManifestSha256'])
@@ -189,7 +231,7 @@ def remote_refs():
 
 
 def verify_archive_release(archive, proposed, report_path, policy_path, review_path, review_sha,
-                           *, run, jobs, artifact, engine_path, filtered_input, baseline):
+                           *, run, jobs, artifact, engine_path, filtered_input, baseline, fresh_report_path):
     """Check trusted API evidence, archive and reviewed release; no writes except temp extraction."""
     review = checked_json(review_path, review_sha)
     check_ref_lease(remote_refs(), review['latestMain'])
@@ -201,6 +243,7 @@ def verify_archive_release(archive, proposed, report_path, policy_path, review_p
         bundle = Path(tmp) / 'bundle'
         unpack(archive, bundle, sha)
         result = verify_release(bundle, proposed, report_path, policy_path, review_path, review_sha,
-                                engine_path=engine_path, filtered_input=filtered_input, baseline=baseline)
+                                engine_path=engine_path, filtered_input=filtered_input, baseline=baseline,
+                                fresh_report_path=fresh_report_path)
     check_ref_lease(remote_refs(), review['latestMain'])
     return result  # Not a ref update lease; publisher must still use an atomic expected-head operation.

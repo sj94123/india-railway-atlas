@@ -8,7 +8,8 @@ import warnings
 import zipfile
 
 from release_gate import (ROOT_FILES, digest, unpack, check_transform, check_report,
-                          check_provenance, check_ref_lease, CANDIDATE, REPO, BRANCH, WORKFLOW)
+                          check_provenance, check_ref_lease, CANDIDATE, REPO, BRANCH, WORKFLOW,
+                          check_fresh_report, FRESH_PAIRS)
 
 
 class GateTest(unittest.TestCase):
@@ -95,6 +96,31 @@ class GateTest(unittest.TestCase):
         refs['refs/heads/'+BRANCH] = 'b'*40
         with self.assertRaises(ValueError):
             check_ref_lease(refs,'a'*40)
+
+    def test_fresh_report(self):
+        binding = {'source': {'sha256': 'c'}}
+        reviewed = dict(candidateCommit=CANDIDATE,bindingSha256='a',engineSha256='b',
+                        stationDenominator=4,coverage=dict(resolved=2,unresolved=1,noClaim=1,networkBlocked=0),
+                        automaticDirectionalSuccesses=2)
+        raw = dict(reviewed,status='review-required-not-accepted',source=binding['source'],pairs=[])
+        for a,b,x,y in FRESH_PAIRS:
+            raw['pairs'].append(dict(a=a,b=b,stationIds=[x,y],automatic=[
+                {'status':'attachment-unresolved'}, {'status':'attachment-unresolved'}]))
+        raw['pairs'][0]['automatic'] = [dict(status='ok',km=38.8,loaded=8,pointCount=10)]*2
+        self.assertEqual(check_fresh_report(raw,reviewed,binding),2)
+        for mutate in (
+                lambda r: r['pairs'].pop(),
+                lambda r: r['pairs'][1].update(stationIds=['wrong','wrong']),
+                lambda r: r['pairs'][0]['automatic'].pop(),
+                lambda r: r['pairs'][0]['automatic'][0].update(km=float('inf')),
+                lambda r: r['pairs'][0]['automatic'][0].update(loaded=49),
+                lambda r: r['pairs'][0]['automatic'][0].update(status='attachment-unresolved'),
+                lambda r: r.update(automaticDirectionalSuccesses=4),
+                lambda r: r.update(stationDenominator=5),
+                lambda r: r.update(candidateCommit='old')):
+            bad=copy.deepcopy(raw); mutate(bad)
+            with self.assertRaises(ValueError):
+                check_fresh_report(bad,reviewed,binding)
 
     def test_report(self):
         p = dict(schemaVersion=1,candidateCommit=CANDIDATE,minimumResolved=2,minimumAutomaticDirectionalSuccesses=1,
