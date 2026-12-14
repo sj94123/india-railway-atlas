@@ -43,7 +43,9 @@ class AssociationTest(unittest.TestCase):
         return result
 
     def test_empty_role_typed_ids_separate_stops(self):
-        self.check(fixture())
+        anchors = self.check(fixture())["anchors"]
+        self.assertEqual([a["memberRoles"] for a in anchors], [["stop"], ["stop_exit_only"]])
+        self.assertEqual([a["directionEligibility"] for a in anchors], ["not-established"] * 2)
 
     def test_reviewed_alias(self):
         d = fixture(); d["objects"].append(dict(d["objects"][0], id=4))
@@ -66,6 +68,63 @@ class AssociationTest(unittest.TestCase):
         d = fixture(); d["objects"].append(dict(d["objects"][0], id=4)); d["objects"][3]["members"].append({"type": "node", "id": 4, "role": "station"}); self.check(d, "station-identity-not-unique")
         d = fixture(); d["aliases"] = [{"member": "node/1", "station": f"node/{n}"} for n in (4, 5)]; self.check(d, "alias-collision")
         d = fixture(); d["objects"].append(dict(d["objects"][0], id=4, scope="metro")); d["aliases"] = [{"member": "node/1", "station": "node/4"}]; self.check(d, "alias-or-station-scope-unresolved")
+
+    def test_global_ownership(self):
+        d = fixture()
+        d["objects"].append(dict(d["objects"][0], id=4))
+        other = copy.deepcopy(d["objects"][3])
+        other["id"] = 2
+        other["members"][0]["id"] = 4
+        d["objects"].append(other)
+        report = associate(d)
+        self.assertEqual(report["counts"], {"unresolved": 2})
+        self.assertEqual(len(report["ownershipConflicts"]), 2)
+        for row in report["relations"]:
+            self.assertIn("global-stop-ownership-conflict", row["reasons"])
+            self.assertEqual(row["anchors"], [])
+        # Same canonical station and identical roles can be corroborating claims.
+        other["members"][0]["id"] = 1
+        self.assertEqual(associate(d)["counts"], {"osm-associated": 2})
+        # Same station, contradictory directional role is not corroboration.
+        other["members"][1]["role"] = "stop_entry_only"
+        self.assertEqual(associate(d)["counts"], {"unresolved": 2})
+        # Missing station in a competing claim must not let the valid one win.
+        other["members"][0]["id"] = 999
+        self.assertEqual(associate(d)["counts"], {"unresolved": 2})
+        # Order of relations must not decide the winning claimant.
+        d["objects"].reverse()
+        self.assertEqual(associate(d)["counts"], {"unresolved": 2})
+
+    def test_alias_review_and_canonical_stop(self):
+        d = fixture()
+        target = dict(d["objects"][0], id=4)
+        d["objects"].append(target)
+        d["aliases"] = [{"member": "node/1", "station": "node/4"}]
+        self.check(d, "alias-review-unresolved")
+        d["aliases"][0]["review"] = "unreviewed"
+        self.check(d, "alias-review-unresolved")
+        d["aliases"][0]["review"] = "fixture"
+        target["tags"] = {"railway": "station", "public_transport": "stop_position"}
+        self.check(d, "alias-or-station-scope-unresolved")
+        target["tags"] = {"railway": "station"}
+        d["aliases"].append({"member": "node/4", "station": "node/1", "review": "fixture"})
+        self.check(d, "alias-chain-unresolved")
+
+    def test_duplicate_incidence_and_roles(self):
+        d = fixture()
+        d["incidence"].append(copy.deepcopy(d["incidence"][0]))
+        self.check(d, "duplicate-track-incidence")
+        d["incidence"][-1]["gradeCompatible"] = False
+        self.check(d, "incomplete-or-conflicting-incidence")
+        d = fixture()
+        d["objects"][3]["members"].append({"type": "node", "id": 2, "role": "stop_entry_only"})
+        self.check(d, "duplicate-or-conflicting-stop-role")
+        d = fixture()
+        d["incidence"][0]["gradeCompatible"] = None
+        self.check(d, "incomplete-or-conflicting-incidence")
+        d = fixture()
+        d["requestedGauge"] = "unknown"
+        self.check(d, "stop-scope-or-gauge-unresolved")
 
     def test_source_binding(self):
         d = fixture(); d["incidence"][0]["sourceSha256"] = "b" * 64
