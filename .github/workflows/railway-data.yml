@@ -23,8 +23,6 @@ on:
       - '.github/workflows/browser.yml'
       - 'scripts/verify_deployed_tiles.py'
       - '.github/workflows/railway-data.yml'
-  schedule:
-    - cron: '23 4 * * 1'
 permissions:
   contents: read
 concurrency:

@@ -12,23 +12,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 8
     steps:
-      - uses: actions/checkout@v4
-        with:
-          ref: ${{ github.sha }}
-      - name: Verify current source revision
+      - name: Refuse legacy overview publication
         run: |
-          git fetch origin main
-          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
-          test "$(git rev-parse origin/main)" = "$GITHUB_SHA"
-      - run: python tools/overview.py
-      - name: Publish overview
-        run: |
-          git config user.name "railway-data-bot"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add data/overview.json
-          if ! git diff --cached --quiet; then
-            git commit -m "Build nationwide railway overview"
-            git fetch origin main
-            test "$(git rev-parse origin/main)" = "$GITHUB_SHA"
-            git push origin HEAD:refs/heads/main
-          fi
+          echo "Legacy overview publishing is disabled pending validated replacement. Use the railway-data verify mode to check the committed snapshot."
+          exit 1
