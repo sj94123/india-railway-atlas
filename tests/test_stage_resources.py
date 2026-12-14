@@ -1,4 +1,5 @@
 import pathlib
+import re
 import sys
 import tempfile
 import unittest
@@ -50,6 +51,32 @@ class StageResources(unittest.TestCase):
             (root/".hidden").write_bytes(b"x")
             with self.assertRaisesRegex(ValueError,"hidden"):
                 bundle_bytes(root,100)
+
+    def test_stage_download_budget(self):
+        workflow = (pathlib.Path(__file__).resolve().parents[1] /
+                    ".github/workflows/browser.yml").read_text(encoding="utf-8")
+        stage = workflow.split("\n  stage:\n", 1)[1]
+        job_minutes = int(re.search(r"(?m)^    timeout-minutes: (\d+)$", stage)[1])
+        download = stage.split("      - name: Download pinned provider extract and checksum over HTTPS\n", 1)[1]
+        download = download.split("\n      - name:", 1)[0]
+        kill, outer = map(int, re.search(r"timeout --kill-after=(\d+)s (\d+)s", download).groups())
+        checksum = next(line for line in download.splitlines() if 'curl ' in line and '$SOURCE_NAME.md5"' in line)
+        bulk = next(line for line in download.splitlines() if 'curl ' in line and '$base/$SOURCE_NAME"' in line)
+        option = lambda line, name: int(re.search(r"--" + name + r" (\d+)\b", line)[1])
+        self.assertEqual(job_minutes, 120)
+        self.assertEqual((outer, kill), (4500, 5))
+        self.assertGreaterEqual(job_minutes * 60 - outer - kill, 40 * 60)
+        self.assertGreaterEqual(outer, option(checksum, "retry-max-time") +
+                                option(checksum, "max-time") + option(bulk, "max-time"))
+        self.assertEqual(option(bulk, "max-time"), 4380)
+        self.assertEqual(option(bulk, "retry"), 0)
+        self.assertEqual(option(checksum, "max-filesize"), 65536)
+        self.assertEqual(option(bulk, "max-filesize"), 2 * GIB)
+        self.assertIn("ulimit -f 2097152", bulk)
+        for command in (checksum, bulk):
+            self.assertIn('--proto "=https" --proto-redir "=https"', command)
+            self.assertIn("--fail", command)
+        self.assertLess(download.index("provider_checksum"), download.index(bulk))
 
     def test_source_date(self):
         name = "india-261211.osm.pbf"
