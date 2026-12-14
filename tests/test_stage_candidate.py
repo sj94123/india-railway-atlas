@@ -266,6 +266,17 @@ class StagingIntegration(unittest.TestCase):
                 return cli+["verify","--bundle",str(path),"--binding-sha256",sha,
                             "--revision",rev,"--baseline-revision",base]+(["--allow-fixture"] if fixture else [])
             subprocess.run(verify(),cwd=root,check=True)
+            from stage_review_evidence import source_review
+            source_review(bundle, out/"rail.osm.pbf", tmp/"source-review.json", revision, fixture=True)
+            review = json.loads((tmp/"source-review.json").read_text())
+            self.assertTrue(review["fixture"])
+            self.assertEqual(review["bindingSha256"], reviewed)
+            self.assertEqual(review["metrics"], validation)
+            self.assertEqual(review["filteredInputSha256"], manifest["inputEvidence"]["filteredInputSha256"])
+            with self.assertRaises(ValueError):
+                source_review(bundle, source, tmp/"wrong-source-review.json", revision, fixture=True)
+            with self.assertRaises(ValueError):
+                source_review(bundle, out/"rail.osm.pbf", tmp/"forbidden-fixture-review.json", revision)
             fail(verify(fixture=False),"fixture bundle rejected")
             fail(verify(sha="0"*64),"reviewed binding digest mismatch")
             fail(verify(rev="0"*40),"wrong staged revisions")
