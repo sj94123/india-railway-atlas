@@ -1,7 +1,7 @@
 'use strict';
 const {chromium}=require('playwright'),fs=require('node:fs'),assert=require('node:assert/strict'),crypto=require('node:crypto');
-(async()=>{
- const raw=fs.readFileSync(process.env.FRESH_REPORT),report=JSON.parse(raw),b=await chromium.launch({headless:true});
+async function observe(raw,fixture=null){
+ const report=JSON.parse(raw),b=await chromium.launch({headless:true});
  const evidence={candidateCommit:report.candidateCommit,bindingSha256:report.bindingSha256,machineReportSha256:crypto.createHash('sha256').update(raw).digest('hex'),status:'review-required-not-accepted',cases:[]};
  const samples=[
   ['positive',report.pairs.find(x=>x.automatic?.[0]?.status==='ok')],
@@ -17,9 +17,13 @@ const {chromium}=require('playwright'),fs=require('node:fs'),assert=require('nod
    const openPanel=async()=>{if(await p.locator('#panel').evaluate(el=>el.classList.contains('closed')))await press(p.locator('#toggle'));};
    try{
     p.on('pageerror',e=>errors.push(e.message));await p.route('**/*overpass*/**',r=>r.abort());
+    if(fixture)await p.route('**/data/**',r=>{
+     const file=new URL(r.request().url()).pathname.split('/').pop(),data=fixture[file];
+     return data===undefined?r.abort():r.fulfill({contentType:'application/json',body:JSON.stringify(data)});
+    });
     await p.goto(process.env.ATLAS_URL,{waitUntil:'domcontentloaded',timeout:45000});
     await p.waitForFunction(()=>typeof manifest!=='undefined'&&manifest?.stationRoutingIncidence&&Array.isArray(staticStations),{},{timeout:90000});
-    assert.match(await p.locator('#freshness').innerText(),/UNPUBLISHED PROTOTYPE/);
+    assert.match(await p.locator('#freshness').innerText(),fixture?/SYNTHETIC FIXTURE/:/UNPUBLISHED PROTOTYPE/);
     assert.equal(await p.evaluate(()=>manifest.stations),report.stationDenominator);
     const targets=await p.evaluate(ids=>ids.map(id=>{
      const s=staticStations.find(s=>String(s.id)===id);if(!s)throw Error('station missing in UI');
@@ -46,6 +50,8 @@ const {chromium}=require('playwright'),fs=require('node:fs'),assert=require('nod
      }
      await press(p.locator('#routeForm button.primary'));
     }
+    const selected=await p.evaluate(()=>['routeFrom','routeTo'].map(k=>stationCandidates(document.getElementById(k).value).map(s=>String(s.id))));
+    assert.deepEqual(selected,targets.map(x=>[x.id]));row.selectedStationIds=selected.flat();
     await p.waitForFunction(()=>/km mapped path|no straight-line substitute|Routing unsupported|Route unavailable/i.test(document.querySelector('#routeStatus').textContent),{},{timeout:90000});
     row.routeStatus=await p.locator('#routeStatus').textContent();
     row.layers=await p.evaluate(()=>routeLayer.getLayers().length);
@@ -56,7 +62,11 @@ const {chromium}=require('playwright'),fs=require('node:fs'),assert=require('nod
    finally{await p.close();}
   }
  }finally{await b.close();}
+ return evidence;
+}
+module.exports={observe};
+if(require.main===module)observe(fs.readFileSync(process.env.FRESH_REPORT)).then(evidence=>{
  console.log(JSON.stringify(evidence,null,2));
  // Preserve evidence even on missing or failed cases; workflow final gate fails after upload.
  if(evidence.cases.length!==4||evidence.cases.some(x=>x.status!=='observed-pass'))process.exitCode=1;
-})().catch(e=>{console.error(e);process.exitCode=1;});
+}).catch(e=>{console.error(e);process.exitCode=1;});
