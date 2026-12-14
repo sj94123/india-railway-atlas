@@ -62,6 +62,7 @@ jobs:
             echo "::notice::Historical #51 artifact expired; nationwide replay NOT RUN. Review a new source-bound oracle before acceptance."
           else
             gh api "$url/zip" > "$RUNNER_TEMP/nationwide-replay.zip"
+            node tests/track_source_51.cjs "$RUNNER_TEMP/nationwide-replay.zip"
             node tests/nationwide_replay.cjs "$RUNNER_TEMP/nationwide-replay.zip"
           fi
       - name: Actual isolated extractor v2 synthetic PBF
