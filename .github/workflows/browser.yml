@@ -98,6 +98,7 @@ jobs:
           curl --retry 10 --retry-connrefused --retry-delay 1 --fail --silent "$ATLAS_URL" -o /dev/null
           node tests/browser.cjs
           node tests/topology_browser.cjs
+          node tests/fresh_snapshot_browser_fixture.cjs
 
   stage:
     # Manual, exact candidate branch only. Never PR/push/schedule or main.
