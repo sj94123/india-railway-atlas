@@ -35,7 +35,7 @@ permissions:
   contents: read
 jobs:
   browser:
-    if: github.event.repository.private == false && (github.event_name != 'workflow_dispatch' || inputs.mode == 'test')
+    if: github.event.repository.private == false && (github.event_name != 'workflow_dispatch' || (inputs.mode == 'test' || inputs.mode == ''))
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
@@ -66,7 +66,7 @@ jobs:
             node tests/track_source_51.cjs "$RUNNER_TEMP/nationwide-replay.zip"
             node tests/nationwide_replay.cjs "$RUNNER_TEMP/nationwide-replay.zip"
           fi
-      - name: Actual isolated extractor v2 synthetic PBF
+      - name: Actual isolated extractor v3 synthetic PBF
         run: |
           sudo apt-get update -q
           sudo apt-get install -y osmium-tool
@@ -98,7 +98,7 @@ jobs:
 
   stage:
     # Manual, exact candidate branch only. Never PR/push/schedule or main.
-    if: github.event.repository.private == false && github.event_name == 'workflow_dispatch' && inputs.mode == 'stage' && github.ref == 'refs/heads/p1-topology-contract'
+    if: github.event.repository.private == false && github.event_name == 'workflow_dispatch' && inputs.mode == 'stage' && github.ref == 'refs/heads/dev-raw-stop-incidence'
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     concurrency:
@@ -119,6 +119,19 @@ jobs:
           test "$CANDIDATE_SHA" = "$GITHUB_SHA"
           [[ "$SOURCE_NAME" =~ ^india-[0-9]{6}\.osm\.pbf$ ]]
           git fetch --no-tags --depth=1 origin 7a6e8504d40702ac2afa7b52cb787f3681dac608
+      - name: Require successful prior exact-SHA manual test job
+        run: |
+          set -euo pipefail
+          runs=$(curl --fail --silent --show-error --proto '=https' "https://api.github.com/repos/$GITHUB_REPOSITORY/actions/workflows/browser.yml/runs?head_sha=$GITHUB_SHA&event=workflow_dispatch&status=success&per_page=100")
+          found=false
+          for id in $(jq -r --arg sha "$GITHUB_SHA" '.workflow_runs[] | select(.head_sha == $sha and .head_branch == "dev-raw-stop-incidence") | .id' <<< "$runs"); do
+            [[ "$id" != "$GITHUB_RUN_ID" ]] || continue
+            jobs=$(curl --fail --silent --show-error --proto '=https' "https://api.github.com/repos/$GITHUB_REPOSITORY/actions/runs/$id/jobs")
+            if jq -e '.jobs | any(.name == "browser" and .conclusion == "success")' <<< "$jobs" >/dev/null; then
+              echo "Exact test run $id passed"; found=true; break
+            fi
+          done
+          test "$found" = true
       - name: Install candidate tooling
         run: |
           sudo apt-get update -q
@@ -164,6 +177,22 @@ jobs:
           binding_sha=$(sha256sum "$bundle/candidate-binding.json" | cut -d ' ' -f 1)
           python tools/stage_candidate.py verify --bundle "$bundle" --binding-sha256 "$binding_sha" --revision "$GITHUB_SHA" --baseline-revision 7a6e8504d40702ac2afa7b52cb787f3681dac608
           df -h "$RUNNER_TEMP"
+      - name: Fresh snapshot route, section and browser evidence
+        run: |
+          set -euo pipefail
+          bundle="$RUNNER_TEMP/railway-candidate/bundle"
+          node tests/fresh_snapshot.cjs "$bundle" | tee "$RUNNER_TEMP/fresh-snapshot-report.json"
+          sha256sum "$RUNNER_TEMP/fresh-snapshot-report.json"
+          npm install --no-save playwright@1.56.1
+          npx playwright install --with-deps chromium
+          # Ephemeral isolated runner only; preserve checkout's original data.
+          mv data "$RUNNER_TEMP/legacy-data"
+          ln -s "$bundle/snapshot" data
+          python -m http.server 8080 --bind 127.0.0.1 > "$RUNNER_TEMP/atlas-http.log" 2>&1 &
+          server=$!
+          trap 'kill "$server" || true; unlink data; mv "$RUNNER_TEMP/legacy-data" data' EXIT
+          curl --retry 10 --retry-connrefused --retry-delay 1 --fail --silent http://127.0.0.1:8080/ -o /dev/null
+          ATLAS_URL=http://127.0.0.1:8080/ FRESH_REPORT="$RUNNER_TEMP/fresh-snapshot-report.json" node tests/fresh_snapshot_browser.cjs
       - uses: actions/upload-artifact@v4
         if: success() && inputs.free_storage_confirmed == true
         with:

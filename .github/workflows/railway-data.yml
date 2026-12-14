@@ -3,7 +3,7 @@ on:
   workflow_dispatch:
     inputs:
       mode:
-        description: 'Verify existing release only; rebuild blocked until reviewed promotion exists'
+        description: 'Verify existing release only; legacy rebuild explicitly disabled'
         type: choice
         options: [verify, rebuild]
         default: verify
@@ -12,6 +12,7 @@ on:
     branches: [main]
     paths:
       - 'scripts/extract.py'
+      - 'scripts/station_identity.py'
       - 'index.html'
       # Reviewed manual data recovery pushes need verification too. The normal
       # GITHUB_TOKEN publication does not emit another push-triggered run.
@@ -19,7 +20,6 @@ on:
       - '**/*.js'
       - '**/*.css'
       - 'tests/**'
-      - 'scripts/station_identity.py'
       - '.github/workflows/browser.yml'
       - 'scripts/verify_deployed_tiles.py'
       - '.github/workflows/railway-data.yml'
@@ -42,20 +42,23 @@ jobs:
           persist-credentials: false
           fetch-depth: 0
       - name: Fail closed on legacy rebuild request
+        env:
+          DISPATCH_MODE: ${{ inputs.mode }}
         run: |
-          if [ "${{ github.event_name }}" = workflow_dispatch ] && [ "${{ inputs.mode }}" != verify ]; then
-            echo "Legacy rebuild/publication disabled; reviewed candidate promotion not implemented"
+          set -euo pipefail
+          if [ "$GITHUB_EVENT_NAME" = workflow_dispatch ] && [ "$DISPATCH_MODE" != verify ]; then
+            echo "Legacy rebuild/publication disabled pending reviewed snapshot promotion"
             exit 1
           fi
           test "$VERIFY_ONLY" = true
-          test "$(git rev-parse HEAD)" = "${{ github.sha }}"
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
       - name: Record checked-out base
         run: git rev-parse HEAD > "$RUNNER_TEMP/atlas-base"
       - name: Stage committed snapshot for verification only
         run: |
           mkdir "$RUNNER_TEMP/snapshot"
           cp data/*.json "$RUNNER_TEMP/snapshot/"
-      - name: Validate complete snapshot and regenerate overview
+      - name: Validate complete snapshot and compare overview
         run: |
           set -euo pipefail
           python - <<'PY'
@@ -116,11 +119,11 @@ jobs:
           if-no-files-found: error
       - name: Compare actual UI identity policy with Python audit
         run: node tests/station_identity_parity.cjs
-      - name: Reference topology contract and encoding baseline
-        run: node tests/topology_contract.cjs
-      - name: Selected anchor and station association fixture contracts
+      - name: Reference topology and station association regression
         run: |
+          node tests/topology_contract.cjs
           node tests/selected_anchor.cjs
+          node tests/explicit_station_routing.cjs
           PYTHONPATH=scripts python tests/station_association_test.py -v
       - name: Compare deployed app, every tile and summary with exact release
         run: python scripts/verify_deployed_tiles.py --revision "$ATLAS_RELEASE" --wait-seconds 600
