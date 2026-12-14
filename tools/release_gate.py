@@ -194,8 +194,99 @@ def check_transform(staged, proposed, binding, post_manifest_sha):
     return original
 
 
+EVIDENCE_FILES = {'evidence-index.json', 'source-review.json',
+                  'fresh-snapshot-report.json', 'fresh-browser-report.json'}
+
+
+def unpack_evidence(archive, target, expected_sha, cap):
+    archive, target = Path(archive), Path(target)
+    require(archive.is_file() and not archive.is_symlink()
+            and 0 < archive.stat().st_size <= cap and digest(archive) == expected_sha,
+            'compact archive digest or size mismatch')
+    with zipfile.ZipFile(archive) as z:
+        seen, total = set(), 0
+        for m in z.infolist():
+            require(m.filename == m.orig_filename and m.filename in EVIDENCE_FILES
+                    and m.filename not in seen, 'unexpected compact archive member')
+            seen.add(m.filename)
+            require(not m.is_dir() and stat.S_IFMT(m.external_attr >> 16) in (0, stat.S_IFREG)
+                    and not m.flag_bits & 1 and 0 < m.file_size <= 8*1024**2,
+                    'invalid compact archive member')
+            total += m.file_size
+            require(total <= cap, 'combined expanded archive cap exceeded')
+        require(seen == EVIDENCE_FILES, 'incomplete compact archive')
+        target.mkdir(mode=0o700)
+        for m in z.infolist():
+            with z.open(m) as src, (target / m.filename).open('xb') as dst:
+                data = src.read(m.file_size + 1)
+                require(len(data) == m.file_size and not src.read(1), 'compact member length mismatch')
+                dst.write(data)
+    require(digest(archive) == expected_sha, 'compact archive changed')
+
+
+def check_compact(bundle, evidence, binding, review, raw):
+    """Use the reviewed full validator output captured in the successful exact stage job."""
+    bundle, evidence = Path(bundle), Path(evidence)
+    index = checked_json(evidence / 'evidence-index.json', review['evidenceIndexSha256'])
+    require(index['schemaVersion'] == 1 and index['status'] == 'review-required-not-accepted'
+            and index['candidateCommit'] == CANDIDATE
+            and index['bindingSha256'] == review['bindingSha256']
+            and index['runId'] == review['stageRunId'] and index['runAttempt'] == review['stageRunAttempt'],
+            'compact evidence identity mismatch')
+    require(set(index['files']) == EVIDENCE_FILES - {'evidence-index.json'}, 'compact file inventory mismatch')
+    for name, meta in index['files'].items():
+        p = evidence / name
+        require(p.is_file() and not p.is_symlink() and p.stat().st_size == meta['bytes']
+                and digest(p) == meta['sha256'], 'compact evidence file mismatch')
+    source = checked_json(evidence / 'source-review.json', review['sourceReviewSha256'])
+    manifest = read(bundle / 'snapshot/manifest.json')
+    require(source['schemaVersion'] == 1 and source['status'] == 'source-validated-not-accepted'
+            and source['fixture'] is False and source['candidateCommit'] == CANDIDATE
+            and source['baselineCommit'] == BASELINE and source['bindingSha256'] == review['bindingSha256']
+            and source['sourceSha256'] == binding['source']['sha256']
+            and source['filteredInputSha256'] == manifest['inputEvidence']['filteredInputSha256']
+            and source['sourceValidationSha256'] == digest(bundle / 'source-validation.json')
+            and source['validatorSha256'] == review['validatorSha256']
+            and source['validatorSha256'] == digest(Path(__file__).with_name('topology_snapshot.py'))
+            and source['overviewSha256'] == digest(bundle / 'snapshot/overview.json')
+            and source['metrics'] == read(bundle / 'source-validation.json')
+            and bool(source['metrics']['externalSourceWays']), 'full external validation evidence mismatch')
+    require(digest(evidence / 'fresh-snapshot-report.json') == review['freshReportSha256'],
+            'wrong retained machine report')
+    ui = checked_json(evidence / 'fresh-browser-report.json', review['browserReportSha256'])
+    require(ui['candidateCommit'] == CANDIDATE and ui['bindingSha256'] == review['bindingSha256']
+            and ui['machineReportSha256'] == review['freshReportSha256']
+            and ui['status'] == 'review-required-not-accepted', 'browser provenance mismatch')
+    cases = ui['cases']
+    require(type(cases) is list and len(cases) == 4 and
+            {(c['kind'], c['mode']) for c in cases} ==
+            {(k,m) for k in ('positive','unresolved') for m in ('Chromium desktop','Chromium simulated touch')},
+            'missing actual browser case')
+    for case in cases:
+        require(case['status'] == 'observed-pass', 'failed actual browser case')
+        pairs = [p for p in raw['pairs'] if [p['a'],p['b']] == case['pair'] and p['stationIds'] == case['stationIds']]
+        require(len(pairs) == 1 and pairs[0].get('automatic'), 'wrong UI sample identity')
+        status = pairs[0]['automatic'][0]['status']
+        if case['kind'] == 'positive':
+            require(status == 'ok' and case['layers'] > 0 and 'km mapped path' in case['routeStatus'],
+                    'positive browser evidence missing')
+        else:
+            require(status in ('attachment-unresolved','attachment-ambiguous') and case['layers'] == 0
+                    and re.search('unresolved|ambiguous|unsupported',case['routeStatus'],re.I),
+                    'unresolved browser evidence missing')
+    counts = raw['coverage']
+    eligible = raw['stationDenominator'] - counts['networkBlocked']
+    require(eligible > 0 and 2 * counts['resolved'] >= eligible
+            and raw['automaticDirectionalSuccesses'] >= 16, 'predeclared minimum threshold failed')
+    complete = {(p['a'],p['b']) for p in raw['pairs'] if p.get('automatic')
+                and len(p['automatic']) == 2 and all(v['status']=='ok' for v in p['automatic'])}
+    require(bool(complete & {('INDB','DWX'),('DWX','UJN'),('DWX','MKC'),('RTM','NAD'),('BPL','BSL'),('BRC','ST'),('ST','BVI'),('JL','NK')})
+            and bool(complete & {('NDLS','GZB'),('NDLS','MMCT'),('NZM','CSMT')})
+            and ('HWH','GHY') in complete, 'predeclared regional threshold failed')
+
+
 def verify_release(bundle, proposed, report_path, policy_path, review_path, review_sha,
-                   *, engine_path, filtered_input, baseline, fresh_report_path):
+                   *, engine_path, filtered_input, baseline, fresh_report_path, compact_evidence=None):
     """Require a separately reviewed digest; do not infer approval from CI success."""
     from stage_candidate import verify_bundle
     from topology_snapshot import validate
@@ -212,8 +303,12 @@ def verify_release(bundle, proposed, report_path, policy_path, review_path, revi
     check_report(report, policy, binding, review['bindingSha256'], review['engineSha256'])
     raw = checked_json(fresh_report_path, review['freshReportSha256'])
     check_fresh_report(raw, report, binding)
-    validate(Path(bundle) / 'snapshot', allow_prototype=True, filtered_input=filtered_input,
-             baseline=baseline, baseline_commit=BASELINE)
+    if compact_evidence is None:
+        validate(Path(bundle) / 'snapshot', allow_prototype=True, filtered_input=filtered_input,
+                 baseline=baseline, baseline_commit=BASELINE)
+    else:
+        require(filtered_input is None, 'choose one source validation method')
+        check_compact(bundle, compact_evidence, binding, review, raw)
     return check_transform(Path(bundle) / 'snapshot', proposed, binding, review['postManifestSha256'])
 
 
@@ -231,7 +326,8 @@ def remote_refs():
 
 
 def verify_archive_release(archive, proposed, report_path, policy_path, review_path, review_sha,
-                           *, run, jobs, artifact, engine_path, filtered_input, baseline, fresh_report_path):
+                           *, run, jobs, artifact, engine_path, filtered_input, baseline, fresh_report_path,
+                           evidence_archive=None, evidence_artifact=None):
     """Check trusted API evidence, archive and reviewed release; no writes except temp extraction."""
     review = checked_json(review_path, review_sha)
     check_ref_lease(remote_refs(), review['latestMain'])
@@ -242,8 +338,25 @@ def verify_archive_release(archive, proposed, report_path, policy_path, review_p
     with tempfile.TemporaryDirectory(prefix='atlas-release-') as tmp:
         bundle = Path(tmp) / 'bundle'
         unpack(archive, bundle, sha)
+        compact = None
+        if evidence_archive is not None:
+            e = evidence_artifact
+            require(e is not None and e['id'] == review['evidenceArtifactId'] != artifact['id']
+                    and e['name'] == 'railway-v2-compact-review-evidence' and e['expired'] is False
+                    and e['workflow_run']['id'] == run['id'] and e['workflow_run']['head_sha'] == CANDIDATE
+                    and run['run_attempt'] == review['stageRunAttempt']
+                    and e['digest'] == 'sha256:' + review['evidenceArchiveSha256']
+                    and 0 < e['size_in_bytes'] <= CAP-artifact['size_in_bytes'],
+                    'wrong compact artifact metadata')
+            compact = Path(tmp) / 'evidence'
+            expanded = sum(p.stat().st_size for p in bundle.rglob('*') if p.is_file())
+            unpack_evidence(evidence_archive, compact, review['evidenceArchiveSha256'],
+                            min(CAP-expanded, CAP-Path(archive).stat().st_size))
+            fresh_report_path = compact / 'fresh-snapshot-report.json'
+        else:
+            require(evidence_artifact is None, 'missing compact archive')
         result = verify_release(bundle, proposed, report_path, policy_path, review_path, review_sha,
                                 engine_path=engine_path, filtered_input=filtered_input, baseline=baseline,
-                                fresh_report_path=fresh_report_path)
+                                fresh_report_path=fresh_report_path, compact_evidence=compact)
     check_ref_lease(remote_refs(), review['latestMain'])
     return result  # Not a ref update lease; publisher must still use an atomic expected-head operation.
