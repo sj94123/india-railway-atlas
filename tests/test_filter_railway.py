@@ -85,5 +85,113 @@ class FilterRailway(unittest.TestCase):
             self.assertEqual(sha256(output), report["filtered"]["sha256"])
 
 
+    def test_stop_area_raw_parity_and_old_omission(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            original, source, old, output, evidence = [root / name for name in
+                ("original.osm.pbf", "source.osm.pbf", "old.osm.pbf",
+                 "new.osm.pbf", "evidence.json")]
+            with osmium.SimpleWriter(str(original)) as writer:
+                for nid, tags in [
+                    (1, {"public_transport": "stop_position", "train": "yes"}),
+                    (2, {"public_transport": "platform", "bus": "yes"}),
+                    (3, {"public_transport": "stop_position", "subway": "yes"}),
+                    (4, {"railway": "station", "name": "Generic station"}),
+                    (5, {}),
+                ]:
+                    writer.add_node(osmium.osm.mutable.Node(
+                        id=nid, version=3, location=(77 + nid * .001, 22), tags=tags))
+                # The same numeric ID as a node is a distinct typed member.
+                writer.add_way(osmium.osm.mutable.Way(id=1, version=2,
+                    nodes=[4, 5], tags={"public_transport": "platform"}))
+                for rid, version, tags, members in [
+                    (201, 4, {"type": "public_transport", "public_transport": "stop_area"},
+                     [("n", 1, "stop_entry_only"), ("w", 1, "platform"), ("n", 4, "")]),
+                    (202, 5, {"type": "public_transport", "public_transport": "stop_area"},
+                     [("n", 2, "platform"), ("n", 3, "stop_exit_only")]),
+                    (203, 6, {"type": "public_transport", "public_transport": "stop_area"},
+                     [("n", 2, "platform"), ("n", 1, "stop"), ("n", 999, "platform")]),
+                    (204, 1, {"type": "multipolygon", "public_transport": "stop_area"},
+                     [("n", 4, "")]),
+                    (205, 2, {"type": "public_transport", "public_transport": "stop_area"},
+                     [("r", 201, ""), ("n", 5, "")]),
+                ]:
+                    writer.add_relation(osmium.osm.mutable.Relation(
+                        id=rid, version=version, tags=tags, members=members))
+            subprocess.run(["osmium", "cat", str(original), "-o", str(source),
+                            "--output-header=osmosis_replication_timestamp=2020-01-02T03:04:05Z"],
+                           check=True)
+            # Literal previous acquisition expressions, not the new policy constant.
+            subprocess.run(["osmium", "tags-filter", str(source),
+                "w/railway=rail,narrow_gauge,construction,proposed,disused,abandoned",
+                "w/construction:railway", "w/proposed:railway", "w/disused:railway",
+                "w/abandoned:railway", "nwr/railway=station,halt", "-o", str(old)],
+                check=True)
+
+            # Separate SimpleHandler oracle: independent of production FileProcessor.
+            class Oracle(osmium.SimpleHandler):
+                def __init__(self):
+                    super().__init__()
+                    self.relations, self.members = {}, {}
+                def node(self, obj):
+                    self.members[("n", obj.id)] = (obj.version, dict(obj.tags))
+                def way(self, obj):
+                    self.members[("w", obj.id)] = (obj.version, dict(obj.tags))
+                def relation(self, obj):
+                    self.members[("r", obj.id)] = (obj.version, dict(obj.tags))
+                    if obj.tags.get("public_transport") == "stop_area":
+                        self.relations[obj.id] = (obj.version, dict(obj.tags),
+                            [(m.type, m.ref, m.role) for m in obj.members])
+            def scan(path):
+                capture = Oracle()
+                capture.apply_file(str(path))
+                return capture
+            raw, previous = scan(source), scan(old)
+            self.assertEqual(set(raw.relations), {201, 202, 203, 204, 205})
+            self.assertEqual(previous.relations, {})
+            report = filter_candidate(source, output, evidence, sha256(source), fixture=True)
+            actual = scan(output)
+            self.assertEqual(actual.relations, raw.relations)
+            audit = report["stopAreaInventory"]
+            self.assertEqual(report["policy"]["version"], 3)
+            self.assertEqual(audit["rawRelationCount"], 5)
+            self.assertEqual(audit["filteredRelationCount"], 5)
+            self.assertEqual(audit["rawTypedMemberCount"], 7)
+            self.assertEqual(audit["filteredTypedMemberCount"], 7)
+            self.assertEqual(audit["invalidRelationTypeCount"], 1)
+            self.assertEqual(audit["relationsWithMissingSourceMembers"], 1)
+            self.assertEqual(audit["coverageCategories"], {
+                "train-only-signal": 1, "multi-mode-signal": 2,
+                "other-mode-signal": 0, "unknown-mode": 2})
+            for relation in audit["relations"]:
+                self.assertEqual((relation["version"], relation["tags"],
+                    [(m["type"], m["id"], m["role"]) for m in relation["members"]]),
+                    raw.relations[relation["id"]])
+            for key, row in audit["memberInventory"].items():
+                typed = (row["type"], row["id"])
+                self.assertEqual(key, typed[0] + str(typed[1]))
+                self.assertEqual((row["version"], row["tags"]), raw.members[typed])
+                self.assertEqual(actual.members[typed], raw.members[typed])
+            summaries = {row["id"]: row for row in audit["relationSummaries"]}
+            self.assertEqual(summaries[203]["missingFromSource"],
+                             [{"index": 2, "type": "n", "id": 999, "role": "platform"}])
+            self.assertEqual(summaries[202]["modeSignals"], ["bus", "subway"])
+            self.assertFalse(summaries[204]["validRelationType"])
+            # Omission and member mutation must fail even when IDs still match.
+            from filter_railway import audit_stop_areas, reconcile_stop_areas, stop_areas, referenced_members
+            with self.assertRaisesRegex(ValueError, "relation inventory mismatch"):
+                audit_stop_areas(source, old)
+            relations = stop_areas(source)
+            members = referenced_members(source, relations)
+            changed = dict(members)
+            changed["n1"] = {**members["n1"], "version": 99}
+            with self.assertRaisesRegex(ValueError, "typed member inventory mismatch"):
+                reconcile_stop_areas(relations, relations, members, changed)
+            changed = dict(members)
+            del changed["w1"]
+            with self.assertRaisesRegex(ValueError, "typed member inventory mismatch"):
+                reconcile_stop_areas(relations, relations, members, changed)
+
+
 if __name__ == "__main__":
     unittest.main()
