@@ -310,7 +310,11 @@ class StagingIntegration(unittest.TestCase):
             stage=browser.split("\n  stage:\n",1)[1]
             self.assertIn("github.event_name == 'workflow_dispatch'",stage)
             self.assertIn("inputs.mode == 'stage'",stage)
-            self.assertIn("refs/heads/p1-topology-contract",stage)
+            self.assertIn("github.ref == 'refs/heads/dev-raw-stop-incidence'",stage)
+            self.assertNotIn("refs/heads/p1-topology-contract",stage)
+            self.assertIn('.head_branch == "dev-raw-stop-incidence"',stage)
+            self.assertIn('test "$CANDIDATE_SHA" = "$GITHUB_SHA"',stage)
+            self.assertIn('.head_sha == $sha',stage)
             self.assertIn("contents: read",browser)
             self.assertIn("persist-credentials: false",stage)
             self.assertNotIn("--fixture",stage)
