@@ -9,7 +9,7 @@ import zipfile
 
 from release_gate import (ROOT_FILES, digest, unpack, check_transform, check_report,
                           check_provenance, check_ref_lease, CANDIDATE, REPO, BRANCH, WORKFLOW,
-                          check_fresh_report, FRESH_PAIRS)
+                          check_fresh_report, FRESH_PAIRS, EVIDENCE_FILES, unpack_evidence)
 
 
 class GateTest(unittest.TestCase):
@@ -50,6 +50,29 @@ class GateTest(unittest.TestCase):
         p = self.archive(('snapshot/20_75.json', 'x'*100000))
         with self.assertRaises(ValueError):
             unpack(p, self.root / 'out', digest(p), cap=4096)
+
+    def test_compact_archive(self):
+        p = self.root / 'compact.zip'
+        def make(extra=None):
+            with zipfile.ZipFile(p, 'w', compression=zipfile.ZIP_DEFLATED) as z:
+                for name in sorted(EVIDENCE_FILES):
+                    z.writestr(name, '{}')
+                if extra:
+                    z.writestr(*extra)
+        make()
+        unpack_evidence(p, self.root/'compact', digest(p), 4096)
+        self.assertEqual({x.name for x in (self.root/'compact').iterdir()}, EVIDENCE_FILES)
+        for extra in (('../escape','x'), ('source-review.json','x')):
+            with warnings.catch_warnings():
+                warnings.simplefilter('ignore', UserWarning)
+                make(extra)
+            with self.assertRaises(ValueError):
+                unpack_evidence(p, self.root/'bad', digest(p), 4096)
+        make()
+        with self.assertRaises(ValueError):
+            unpack_evidence(p, self.root/'bad', digest(p), 1)
+        with self.assertRaises(ValueError):
+            unpack_evidence(p, self.root/'bad', '0'*64, 4096)
 
     def test_transform(self):
         a, b = self.root/'a', self.root/'b'
