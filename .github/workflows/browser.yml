@@ -71,6 +71,7 @@ jobs:
           sudo apt-get install -y osmium-tool
           python -m pip install osmium==4.4.0
           python tests/test_filter_railway.py -v
+          python tests/test_raw_stop_incidence.py -v
           python tests/test_extract_topology.py -v
       - name: Pinned baseline railway coverage and synthetic comparison
         run: |

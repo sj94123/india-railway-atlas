@@ -8,6 +8,8 @@ import pathlib
 import re
 import subprocess
 import sys
+import time
+import resource
 
 from railway_coverage import PINNED_BASELINE, git, pinned_files, verified_bytes, compare
 from topology_snapshot import require, read, digest, validate
@@ -15,6 +17,7 @@ ROOT = pathlib.Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
 from filter_railway import filter_candidate, POLICY_VERSION, EXPRESSIONS, reconcile_stop_areas
 from association_claims import station_claims
+from raw_stop_incidence import scan_raw_ways, checked_incidence
 
 PROVIDER = "https://download.geofabrik.de/asia/"
 SHA = re.compile(r"[0-9a-f]{64}")
@@ -87,7 +90,7 @@ def expected_files(manifest, *, fixture=False):
             and all(re.fullmatch(r"[0-9]+_[0-9]+", c) for c in cells), "invalid cells")
     return {"snapshot/" + n for n in ["manifest.json", "stations.json", "station-audit.json",
             "way-audit.json", "overview.json", *(c + ".json" for c in cells)]} | {
-            "provider.md5", "filter-evidence.json", "source-validation.json", "coverage.json"}
+            "provider.md5", "filter-evidence.json", "source-validation.json", "coverage.json", "raw-stop-incidence.json"}
 
 
 def canonical_json(value):
@@ -175,6 +178,20 @@ def verify_acquisition(evidence):
     return inv
 
 
+def incidence_binding(report, evidence, snapshot, manifest):
+    def graph_rows():
+        for cell in manifest["cells"]:
+            yield from read(snapshot / (cell + ".json"))
+    return {
+        "sourceSha256": evidence["upstream"]["sha256"],
+        "filteredInputSha256": evidence["filtered"]["sha256"],
+        "report": report,
+        "reconciliation": checked_incidence(report, evidence["stopAreaInventory"],
+            manifest["stationAssociationClaims"], read(snapshot / "stations.json"),
+            read(snapshot / "way-audit.json"), graph_rows())
+    }
+
+
 def verify_bundle(bundle, expected_digest, *, revision, baseline_revision, allow_fixture=False):
     """Integrity preflight, not an authorization or graph acceptance."""
     require(SHA.fullmatch(expected_digest) and REV.fullmatch(revision)
@@ -212,6 +229,10 @@ def verify_bundle(bundle, expected_digest, *, revision, baseline_revision, allow
     require(canonical_json(manifest.get("stationAssociationClaims")) == canonical_json(station_claims(
             f, read(bundle / "snapshot/stations.json"), read(bundle / "snapshot/station-audit.json"))),
             "station association claim reconciliation mismatch")
+    incidence = read(bundle / "raw-stop-incidence.json")
+    require(canonical_json(incidence) == canonical_json(incidence_binding(
+        incidence["report"], f, bundle / "snapshot", manifest)),
+        "raw incidence binding mismatch")
     require(f["upstream"]["replicationTimestamp"] == source["replicationTimestamp"],
             "source timestamp binding mismatch")
     source_timestamp(source["filename"], source["replicationTimestamp"], binding["builtAt"])
@@ -254,6 +275,10 @@ def stage(source, checksum, name, output, revision, *, fixture=False):
                                 source_sha, source_url=url, fixture=fixture)
     built_at = datetime.datetime.now(datetime.timezone.utc).isoformat()
     timestamp = source_timestamp(name, evidence["upstream"]["replicationTimestamp"], built_at)
+    scan_start = time.monotonic()
+    raw_incidence = scan_raw_ways(source, evidence["stopAreaInventory"])
+    print("Raw incidence scan elapsed seconds:", round(time.monotonic()-scan_start, 3),
+          "process peak RSS KiB:", resource.getrusage(resource.RUSAGE_SELF).ru_maxrss, flush=True)
     require(md5(source) == expected_md5 and digest(source) == source_sha, "upstream bytes changed")
     snapshot = bundle / "snapshot"
     subprocess.run([sys.executable, str(ROOT / "scripts/extract.py"), str(filtered), "--topology-v2",
@@ -270,6 +295,9 @@ def stage(source, checksum, name, output, revision, *, fixture=False):
     write(snapshot / "overview.json", overview)
     require(read(snapshot / "overview.json") == overview, "overview serialization mismatch")
     write(bundle / "source-validation.json", metrics)
+    incidence_path = bundle / "raw-stop-incidence.json"
+    write(incidence_path, incidence_binding(raw_incidence, evidence, snapshot, manifest))
+    print("Raw incidence evidence bytes:", incidence_path.stat().st_size, flush=True)
     coverage = compare(ROOT / "data", snapshot, repo=ROOT, commit=PINNED_BASELINE)
     write(bundle / "coverage.json", coverage)
     require(baseline_hashes(ROOT, ROOT / "data", PINNED_BASELINE) == base, "baseline changed")

@@ -15,6 +15,8 @@ from stage_candidate import (PINNED_BASELINE, source_urls, provider_checksum, md
                              verify_bundle, expected_files, digest, canonical_json)
 from filter_railway import EXPRESSIONS, reconcile_stop_areas
 from association_claims import station_claims
+from raw_stop_incidence import collect_incidence, explicit_stop_ids
+from stage_candidate import incidence_binding
 
 class Candidate(unittest.TestCase):
     def test_provider(self):
@@ -107,6 +109,10 @@ class Candidate(unittest.TestCase):
             replace(snap/"station-audit.json",audit)
             m["stationAssociationClaims"] = station_claims(filter_evidence,stations,audit)
             replace(snap/"manifest.json",m)
+            replace(snap/"20_75.json",[])
+            raw_report = collect_incidence(explicit_stop_ids(filter_evidence["stopAreaInventory"]), [])
+            incidence = incidence_binding(raw_report,filter_evidence,snap,m)
+            replace(root/"raw-stop-incidence.json",incidence)
             replace(root/"source-validation.json",{"externalSourceWays":{},"stations":1})
             replace(root/"coverage.json",{"baselineCommit":base_rev,"baselineSha256":{k:v for k,v in base.items()
                    if k in ("manifest.json","20_75.json")}})
@@ -163,6 +169,13 @@ class Candidate(unittest.TestCase):
             replace(root/"filter-evidence.json",filter_evidence)
             binding["files"]=inventory(root);replace(path,binding)
             verify_bundle(root,digest(path),revision=rev,baseline_revision=base_rev)
+            bad_incidence = copy.deepcopy(incidence)
+            bad_incidence["reconciliation"]["automaticAnchorsEstablished"] = 1
+            replace(root/"raw-stop-incidence.json",bad_incidence)
+            binding["files"]=inventory(root);replace(path,binding)
+            with self.assertRaisesRegex(ValueError,"raw incidence binding mismatch"):
+                verify_bundle(root,digest(path),revision=rev,baseline_revision=base_rev)
+            replace(root/"raw-stop-incidence.json",incidence)
             m["fixture"]=True
             replace(snap/"manifest.json",m)
             binding["files"]=inventory(root);replace(path,binding)
@@ -230,6 +243,11 @@ class StagingIntegration(unittest.TestCase):
             self.assertEqual(manifest["stations"],2)
             self.assertEqual(manifest["stationAssociationClaims"]["counts"],{"explicit-claim-pending-incidence":1})
             self.assertEqual(manifest["stationAssociationClaims"]["stations"]["1"]["claims"][0]["stopMembers"][0]["nodeId"],"2")
+            incidence = json.loads((bundle/"raw-stop-incidence.json").read_text())
+            self.assertEqual(incidence["reconciliation"]["rawStopOccurrences"],1)
+            self.assertEqual(incidence["reconciliation"]["emittedStopOccurrences"],1)
+            self.assertEqual(incidence["reconciliation"]["coverage"]["stationCount"],2)
+            self.assertEqual(incidence["reconciliation"]["coverage"]["counts"]["no-retained-explicit-claim"],1)
             self.assertEqual(validation["externalSourceWays"]["includedWays"],2)
             self.assertEqual(coverage["candidateMappedWayCount"],2)
             self.assertEqual(coverage["baselineWayCount"],62856)
