@@ -44,7 +44,10 @@ async function main(){
   if(x.status!=='ok')return {status:x.status,detail:x.detail||null,loaded:x.loaded};
   assert(Number.isFinite(x.km)&&x.km>0);assert(x.loaded<=48);assert(x.points.length>1);
   assert(x.points.every(p=>p.length===2&&p.every(Number.isFinite)));
-  return {status:x.status,km:x.km,loaded:x.loaded,attachments:x.attachments,unknownGauge:x.unknownGauge,unknownNetwork:x.unknownNetwork,pointCount:x.points.length};
+  assert(Array.isArray(x.ways)&&x.ways.length>0);
+  const rows=x.ways.map(w=>({id:w.id,run:w.run,tags:w.tags,geometrySha256:hash(JSON.stringify(w.geometry))}));
+  assert(rows.every(w=>T.lifecycle(w.tags)==='operational'&&!T.networkScope(w.tags).blocked));
+  return {status:x.status,km:x.km,loaded:x.loaded,attachments:x.attachments,unknownGauge:x.unknownGauge,unknownNetwork:x.unknownNetwork,pointCount:x.points.length,waySteps:rows.length,waySequenceSha256:hash(JSON.stringify(rows)),geometrySha256:hash(JSON.stringify(x.points)),waySamples:[rows[0],rows[Math.floor(rows.length/2)],rows.at(-1)]};
  }
  for(const [a,b,ea,eb,km,tiles] of old.pairs){
   const x=ids.get(old.stations[a]),y=ids.get(old.stations[b]),p={a,b,stationIds:[old.stations[a],old.stations[b]],historicalKm:km,historicalTileBudget:tiles};
@@ -78,6 +81,17 @@ async function main(){
  }
  report.automaticDirectionalSuccesses=report.pairs.flatMap(p=>p.automatic||[]).filter(v=>v.status==='ok').length;
  report.historicalSelectedDirectionalSuccesses=report.pairs.flatMap(p=>Array.isArray(p.historicalEdgeSelection)?p.historicalEdgeSelection:[]).filter(v=>v.status==='ok').length;
+ const complete=(a,b)=>report.pairs.some(p=>p.a===a&&p.b===b&&p.automatic?.length===2&&p.automatic.every(v=>v.status==='ok'));
+ const groups={westCentral:[['INDB','DWX'],['DWX','UJN'],['DWX','MKC'],['RTM','NAD'],['BPL','BSL'],['BRC','ST'],['ST','BVI'],['JL','NK']],Delhi:[['NDLS','GZB'],['NDLS','MMCT'],['NZM','CSMT']],eastNortheast:[['HWH','GHY']]};
+ const eligible=report.stationDenominator-report.coverage.networkBlocked;
+ report.minimumThresholds={eligible,minimumResolvedFraction:0.5,minimumAutomaticDirectionalSuccesses:16,coverageMet:eligible>0&&2*report.coverage.resolved>=eligible,directionalMet:report.automaticDirectionalSuccesses>=16,groups:Object.fromEntries(Object.entries(groups).map(([k,pairs])=>[k,pairs.some(([a,b])=>complete(a,b))]))};
+ // Fixed historical OSM way/tile sample, not current official track-count verification.
+ const fixed=[[372940394,'14_77'],[729313520,'19_72'],[224232645,'20_72'],[678892650,'20_72'],[807549767,'20_72'],[207743509,'23_79'],[207759673,'23_79'],[207590770,'24_74'],[933771131,'25_79'],[69755487,'25_81'],[610020876,'25_81'],[810060843,'25_81'],[828144785,'25_81'],[491971267,'27_81'],[492215493,'27_81'],[97246730,'9_76']];
+ report.trackSamples=[];
+ for(const [id,k] of fixed){
+  const found=m.cells.includes(k)?(await tile(k)).filter(w=>w.id===id&&w.run===0):[];
+  report.trackSamples.push({id,tile:k,status:found.length===1?'source-row-present':'missing-or-ambiguous',rows:found.map(w=>({tags:w.tags,lifecycle:T.lifecycle(w.tags),firstVertices:w.geometry.slice(0,2),geometrySha256:hash(JSON.stringify(w.geometry))}))});
+ }
  // Two directions individually tested, not legal whole-path movement evidence.
  console.log(JSON.stringify(report,null,2));
 }
