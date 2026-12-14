@@ -12,6 +12,7 @@ on:
       - 'tools/topology_snapshot.py'
       - 'tools/railway_coverage.py'
       - 'tools/stage_candidate.py'
+      - 'tools/stage_review_evidence.py'
       - '.github/workflows/railway-data.yml'
       - 'data/**'
       - '.github/workflows/browser.yml'
@@ -81,6 +82,8 @@ jobs:
           git fetch --no-tags --depth=1 origin 7a6e8504d40702ac2afa7b52cb787f3681dac608
           python tests/test_stage_resources.py -v
           python tests/test_stage_candidate.py -v
+          node --check tests/fresh_snapshot.cjs
+          node --check tests/fresh_snapshot_browser.cjs
           python tools/railway_coverage.py --baseline data
       - run: npm install --no-save playwright@1.56.1
       - run: npx playwright install --with-deps chromium
@@ -152,9 +155,10 @@ jobs:
           set -euo pipefail
           cd "$RUNNER_TEMP"
           base=https://download.geofabrik.de/asia
-          export SOURCE_NAME base
+          export SOURCE_NAME base ATLAS_REPO="$GITHUB_WORKSPACE"
           /usr/bin/time -v timeout --kill-after=5s 1495s bash -euc '
             (ulimit -f 64; curl --fail --proto "=https" --proto-redir "=https" --location --retry 2 --retry-max-time 60 --max-time 60 --max-filesize 65536 "$base/$SOURCE_NAME.md5" -o provider.md5)
+            PYTHONPATH="$ATLAS_REPO/tools" python -c "from stage_candidate import provider_checksum; import os,pathlib; print(provider_checksum(pathlib.Path(\"provider.md5\").read_text(encoding=\"ascii\"),os.environ[\"SOURCE_NAME\"]))"
             (ulimit -f 2097152; curl --fail --proto "=https" --proto-redir "=https" --location --retry 2 --retry-max-time 1400 --max-time 1400 --max-filesize 2147483648 "$base/$SOURCE_NAME" -o "$SOURCE_NAME")
           '
           test "$(stat -c %s provider.md5)" -le 65536
@@ -177,12 +181,20 @@ jobs:
           binding_sha=$(sha256sum "$bundle/candidate-binding.json" | cut -d ' ' -f 1)
           python tools/stage_candidate.py verify --bundle "$bundle" --binding-sha256 "$binding_sha" --revision "$GITHUB_SHA" --baseline-revision 7a6e8504d40702ac2afa7b52cb787f3681dac608
           df -h "$RUNNER_TEMP"
+      - name: Independently validate complete staged snapshot against retained filtered bytes
+        run: |
+          set -euo pipefail
+          work="$RUNNER_TEMP/railway-candidate"
+          mkdir "$work/review-evidence"
+          /usr/bin/time -v python tools/stage_review_evidence.py source "$work/bundle" "$work/rail.osm.pbf" "$work/review-evidence/source-review.json" "$GITHUB_SHA"
+          sha256sum "$work/review-evidence/source-review.json"
       - name: Fresh snapshot route, section and browser evidence
         run: |
           set -euo pipefail
           bundle="$RUNNER_TEMP/railway-candidate/bundle"
-          node tests/fresh_snapshot.cjs "$bundle" | tee "$RUNNER_TEMP/fresh-snapshot-report.json"
-          sha256sum "$RUNNER_TEMP/fresh-snapshot-report.json"
+          evidence="$RUNNER_TEMP/railway-candidate/review-evidence"
+          node tests/fresh_snapshot.cjs "$bundle" | tee "$evidence/fresh-snapshot-report.json"
+          sha256sum "$evidence/fresh-snapshot-report.json"
           npm install --no-save playwright@1.56.1
           npx playwright install --with-deps chromium
           # Ephemeral isolated runner only; preserve checkout's original data.
@@ -192,7 +204,18 @@ jobs:
           server=$!
           trap 'kill "$server" || true; unlink data; mv "$RUNNER_TEMP/legacy-data" data' EXIT
           curl --retry 10 --retry-connrefused --retry-delay 1 --fail --silent http://127.0.0.1:8080/ -o /dev/null
-          ATLAS_URL=http://127.0.0.1:8080/ FRESH_REPORT="$RUNNER_TEMP/fresh-snapshot-report.json" node tests/fresh_snapshot_browser.cjs
+          # Preserve failed/missing case evidence; fail explicitly after bounded upload.
+          browser_status=0
+          ATLAS_URL=http://127.0.0.1:8080/ FRESH_REPORT="$evidence/fresh-snapshot-report.json" node tests/fresh_snapshot_browser.cjs > "$evidence/fresh-browser-report.json" || browser_status=$?
+          cat "$evidence/fresh-browser-report.json"
+          echo "FRESH_BROWSER_STATUS=$browser_status" >> "$GITHUB_ENV"
+      - name: Bind evidence and check combined free-storage cap
+        env:
+          FREE_STORAGE_CONFIRMED: ${{ inputs.free_storage_confirmed }}
+        run: |
+          set -euo pipefail
+          work="$RUNNER_TEMP/railway-candidate"
+          python tools/stage_review_evidence.py finalize "$work/bundle" "$work/review-evidence"
       - uses: actions/upload-artifact@v4
         if: success() && inputs.free_storage_confirmed == true
         with:
@@ -200,6 +223,15 @@ jobs:
           path: ${{ runner.temp }}/railway-candidate/bundle/
           retention-days: 1
           if-no-files-found: error
+      - uses: actions/upload-artifact@v4
+        if: success() && inputs.free_storage_confirmed == true
+        with:
+          name: railway-v2-compact-review-evidence
+          path: ${{ runner.temp }}/railway-candidate/review-evidence/
+          retention-days: 1
+          if-no-files-found: error
+      - name: Fail if required actual browser cases not established
+        run: test "$FRESH_BROWSER_STATUS" = 0
       - name: Report final free disk
         if: always()
         run: df -h "$RUNNER_TEMP"
