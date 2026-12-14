@@ -47,6 +47,7 @@ jobs:
       - name: Selected anchor and station association fixture contracts
         run: |
           node tests/selected_anchor.cjs
+          node tests/track_source_51.cjs
           PYTHONPATH=scripts python tests/station_association_test.py -v
       - name: Replay retained nationwide source (historical, not production)
         env:
