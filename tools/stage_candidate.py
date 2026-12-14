@@ -17,7 +17,7 @@ ROOT = pathlib.Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
 from filter_railway import filter_candidate, POLICY_VERSION, EXPRESSIONS, reconcile_stop_areas
 from association_claims import station_claims
-from raw_stop_incidence import scan_raw_ways, checked_incidence
+from raw_stop_incidence import scan_raw_ways, checked_incidence, routing_incidence
 
 PROVIDER = "https://download.geofabrik.de/asia/"
 SHA = re.compile(r"[0-9a-f]{64}")
@@ -230,6 +230,8 @@ def verify_bundle(bundle, expected_digest, *, revision, baseline_revision, allow
             f, read(bundle / "snapshot/stations.json"), read(bundle / "snapshot/station-audit.json"))),
             "station association claim reconciliation mismatch")
     incidence = read(bundle / "raw-stop-incidence.json")
+    require(canonical_json(manifest.get("stationRoutingIncidence")) == canonical_json(routing_incidence(
+        incidence["report"], manifest["stationAssociationClaims"])), "routing incidence manifest mismatch")
     require(canonical_json(incidence) == canonical_json(incidence_binding(
         incidence["report"], f, bundle / "snapshot", manifest)),
         "raw incidence binding mismatch")
@@ -288,6 +290,7 @@ def stage(source, checksum, name, output, revision, *, fixture=False):
     manifest = read(manifest_path)
     manifest["stationAssociationClaims"] = station_claims(evidence, read(snapshot / "stations.json"),
                                                          read(snapshot / "station-audit.json"))
+    manifest["stationRoutingIncidence"] = routing_incidence(raw_incidence, manifest["stationAssociationClaims"])
     manifest_path.unlink()
     write(manifest_path, manifest)
     overview, metrics = validate(snapshot, allow_prototype=True, allow_fixture=fixture, check_overview=False,

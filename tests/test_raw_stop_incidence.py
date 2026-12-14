@@ -73,12 +73,17 @@ class RawStopIncidenceTest(unittest.TestCase):
         claims = {'stationCount': 1, 'stations': {}}
         stations = [{'id':1}]
         audit = {'10': {'vertices':4, 'runs':[[0,4]]}}
-        graph = [{'id':10, 'geometry':[{'nodeId':str(n),'vertexIndex':i}
+        graph = [{'id':10, 'tags':{'railway':'rail'}, 'geometry':[{'nodeId':str(n),'vertexIndex':i}
                                       for i,n in enumerate([1,2,3,2])]}]
         result = checked_incidence(report, inventory, claims, stations, audit, graph + graph)
         self.assertEqual((result['rawStopOccurrences'],result['emittedStopOccurrences']), (4,2))
         self.assertEqual(result['automaticAnchorsEstablished'],0)
         import copy
+        bad = copy.deepcopy(report)
+        for row in bad['nodes']['2']:
+            if row['wayId'] == 10: row['tags']['railway'] = 'construction'
+        with self.assertRaisesRegex(ValueError,'classification tag mismatch'):
+            checked_incidence(bad, inventory, claims, stations, audit, graph)
         bad = copy.deepcopy(report)
         bad['nodes']['2'][0]['previousNode'] = 99
         with self.assertRaisesRegex(ValueError,'graph previous node mismatch'):

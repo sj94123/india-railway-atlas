@@ -1,6 +1,18 @@
 """Audit all raw ways incident on explicit stop nodes; never resolve anchors."""
 from collections import Counter
 
+GRAPH_TAGS = 'railway service gauge network operator station construction proposed disused abandoned construction:railway proposed:railway disused:railway abandoned:railway bridge tunnel layer'.split()
+
+
+def routing_incidence(report, claims):
+    """Sparse runtime evidence for explicit pending claims; never a resolved anchor."""
+    ids = {stop['nodeId'] for row in claims['stations'].values()
+           if row['status'] == 'explicit-claim-pending-incidence'
+           for claim in row['claims'] for stop in claim['stopMembers']}
+    return {'schemaVersion': 1, 'sourceSha256': claims['sourceSha256'],
+            'filteredInputSha256': claims['filteredInputSha256'],
+            'nodes': {n: report['nodes'][n] for n in sorted(ids)}}
+
 
 def explicit_stop_ids(inventory):
     ids = set()
@@ -148,6 +160,8 @@ def checked_incidence(report, inventory, claims, stations, way_audit, graph_rows
             entry = raw_positions.get(key)
             need(entry is not None and entry[0] == node, 'graph/raw stop position mismatch')
             r = entry[1]
+            need(all(r['tags'].get(k) == way.get('tags', {}).get(k) for k in GRAPH_TAGS),
+                 'raw/graph classification tag mismatch')
             if offset:
                 need(str(r['previousNode']) == geom[offset-1]['nodeId'], 'graph previous node mismatch')
             if offset+1 < len(geom):

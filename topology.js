@@ -175,6 +175,69 @@ function attachment(graph,s){
  }
  return {...best,status:'ok',sg,mode:'provisional projected station'};
 }
+
+ // New staged manifests require explicit, graph-backed station association.
+ // Historical manifests retain their explicitly provisional attachment behavior.
+ const graphTagKeys='railway service gauge network operator station construction proposed disused abandoned construction:railway proposed:railway disused:railway abandoned:railway bridge tunnel layer'.split(' ');
+ const explicitScope=t=>['ir','suburban'].includes(networkScope(t).scope)&&!networkScope(t).blocked;
+ const directional=t=>Object.entries(t||{}).some(([k,v])=>/^(oneway(?::|$)|railway:(preferred_direction|direction)|direction$)/.test(k)&&v!==''&&v!=='no'&&v!=='both');
+ function manifestAttachment(graph,s,m){
+  if(!m||(!m.stationAssociationClaims&&!m.stationRoutingIncidence))return attachment(graph,s);
+  const unresolved=()=>({status:'attachment-unresolved'});
+  if(networkScope(s.tags).blocked)return {status:'attachment-network-blocked'};
+  const claims=m.stationAssociationClaims,inc=m.stationRoutingIncidence;
+  if(claims?.schemaVersion!==1||inc?.schemaVersion!==1||
+     !/^[a-f0-9]{64}$/.test(claims.sourceSha256||'')||
+     claims.sourceSha256!==inc.sourceSha256||claims.filteredInputSha256!==inc.filteredInputSha256||
+     inc.filteredInputSha256!==m.inputEvidence?.filteredInputSha256)return unresolved();
+  const row=claims.stations?.[String(s.id)];
+  if(row?.status!=='explicit-claim-pending-incidence'||row.claims?.length!==1||
+     row.claims[0].reasons?.length||row.claims[0].stopMembers?.length!==1||
+     row.claims[0].stationMembers?.length!==1)return unresolved();
+  const claim=row.claims[0],member=claim.stationMembers[0],stop=claim.stopMembers[0];
+  if(member.sourceId!==String(s.id)||member.type!==s.osm_type||
+     !['','station'].includes(member.role)||stop.role!=='stop'||
+     !explicitScope(s.tags)||!explicitScope(member.tags)||
+     networkScope(s.tags).scope!==networkScope(member.tags).scope||
+     networkScope(stop.tags).blocked||directional(stop.tags))return unresolved();
+  const id=stop.nodeId,p=graph.nodes.get(id),edges=graph.adj.get(id)||[],raw=inc.nodes?.[id];
+  if(!p||!edges.length||!Array.isArray(raw)||!raw.length||
+     !Number.isFinite(s.lat)||!Number.isFinite(s.lon)||metres(s,p)>500||
+     !Array.isArray(stop.location)||stop.location.length!==2||
+     !stop.location.every(Number.isFinite)||metres(p,{lat:stop.location[1],lon:stop.location[0]})>2)return unresolved();
+  const scope=networkScope(s.tags).scope,sg=gauges(s.tags?.gauge);
+  const grade=e=>JSON.stringify([!!positive(e.w.tags.bridge),!!positive(e.w.tags.tunnel),String(e.w.tags.layer||'0')]);
+  const gauge=edges[0].gs;
+  if(gauge.length!==1||sg.length&&!sg.includes(gauge[0])||
+     !edges.every(e=>e.gs.length===1&&e.gs[0]===gauge[0]&&networkScope(e.w.tags).scope===scope&&
+       grade(e)===grade(edges[0])&&!directional(e.w.tags)))return unresolved();
+  for(const t of [stop.tags,member.tags]){
+   const g=gauges(t?.gauge);
+   if(g.length&&!g.includes(gauge[0]))return unresolved();
+  }
+  // Every rail-like raw incidence must match an actual eligible graph edge,
+  // including exact way/vertex/neighbor and classification. Unknown, excluded,
+  // partially emitted or incompatible rail incidences cannot establish ownership.
+  const expected=new Set();
+  for(const r of raw){
+   const t=r.tags||{};
+   const railLike=!!t.railway||['construction','proposed','disused','abandoned'].some(k=>t[k+':railway']);
+   if(!railLike)continue;
+   if(!eligible(t)||!explicitScope(t)||networkScope(t).scope!==scope||directional(t))return unresolved();
+   for(const [delta,neighbor] of [[-1,r.previousNode],[1,r.nextNode]]){
+    if(neighbor===null)continue;
+    const matches=edges.filter(e=>e.w.id===r.wayId&&
+      (delta<0?e.q.nodeId===id&&e.q.vertexIndex===r.nodeIndex&&e.p.nodeId===String(neighbor):
+       e.p.nodeId===id&&e.p.vertexIndex===r.nodeIndex&&e.q.nodeId===String(neighbor))&&
+       graphTagKeys.every(k=>e.w.tags[k]===t[k]));
+    if(matches.length!==1||expected.has(matches[0].id))return unresolved();
+    expected.add(matches[0].id);
+   }
+  }
+  if(expected.size!==edges.length||!edges.every(e=>expected.has(e.id)))return unresolved();
+  return {status:'ok',node:id,p,d:metres(s,p),sg:[gauge[0]],mode:'OSM explicit stop-area node (not official)',proofNodes:[id,...edges.map(e=>e.to)]};
+ }
+
 // Explicit selection is a provisional endpoint, not evidence of station ownership.
 function snapshotIdentity(m){
  const sha=m?.inputEvidence?.filteredInputSha256;
@@ -193,9 +256,9 @@ function anchorCandidates(graph,s,snapshot){
   return {selection:{snapshot,station:stationBinding(s),edgeId:e.id,gauge:e.gs[0],geometry:JSON.stringify([e.u,e.v,e.p.lat,e.p.lon,e.q.lat,e.q.lon,tagsKey(t)]),t:c.t},point:[c.p.lat,c.p.lon],points:[[e.p.lat,e.p.lon],[e.q.lat,e.q.lon]],metres:c.d,name:t.name||t.ref||'Unnamed mapped track',network:networkScope(t).scope};
  });
 }
-function selectedAttachment(graph,s,choice,snapshot){
- const ordinary=attachment(graph,s);
- if(ordinary.status==='attachment-conflict'||ordinary.status==='attachment-network-blocked'||ordinary.mode==='shared station node')return {status:'selected-anchor-invalid'};
+function selectedAttachment(graph,s,choice,snapshot,manifest){
+ const ordinary=manifestAttachment(graph,s,manifest);
+ if(ordinary.status==='attachment-conflict'||ordinary.status==='attachment-network-blocked'||ordinary.mode==='shared station node'||ordinary.mode==='OSM explicit stop-area node (not official)')return {status:'selected-anchor-invalid'};
  if(!choice||!snapshot||choice.snapshot!==snapshot||choice.station!==stationBinding(s))return {status:'selected-anchor-invalid'};
  const match=anchorCandidates(graph,s,snapshot).find(c=>c.selection.edgeId===choice.edgeId&&c.selection.geometry===choice.geometry&&c.selection.gauge===choice.gauge&&c.selection.t===choice.t);
  if(!match)return {status:'selected-anchor-invalid'};
@@ -216,7 +279,7 @@ async function loadAnchorChoices(manifest,a,b,fetchTile,{limit=48,active=()=>tru
    continue;
   }
   const graph=build(rows);
-  return {status:'ok',choices:[a,b].map(s=>{const ordinary=attachment(graph,s);return {status:ordinary.status,candidates:ordinary.status==='attachment-ambiguous'?anchorCandidates(graph,s,snapshot):[]};}),loaded:loaded.size};
+  return {status:'ok',choices:[a,b].map(s=>{const ordinary=manifestAttachment(graph,s,manifest);return {status:ordinary.status,candidates:['attachment-ambiguous','attachment-unresolved'].includes(ordinary.status)?anchorCandidates(graph,s,snapshot):[]};}),loaded:loaded.size};
  }
  return {status:'cancelled'};
 }
@@ -224,8 +287,8 @@ function route(rows,a,b,options={}){
  const graph=build(rows);
  return {...routeGraph(graph,a,b,options),gradeConflicts:graph.gradeConflicts};
 }
-function routeGraph(graph,a,b,{selections=[],snapshot=null}={}){
- const ac=selections[0]?selectedAttachment(graph,a,selections[0],snapshot):attachment(graph,a),bc=selections[1]?selectedAttachment(graph,b,selections[1],snapshot):attachment(graph,b);
+function routeGraph(graph,a,b,{selections=[],snapshot=null,manifest=null}={}){
+ const ac=selections[0]?selectedAttachment(graph,a,selections[0],snapshot,manifest):manifestAttachment(graph,a,manifest),bc=selections[1]?selectedAttachment(graph,b,selections[1],snapshot,manifest):manifestAttachment(graph,b,manifest);
  if(ac.status!=='ok'||bc.status!=='ok')return {status:ac.status!=='ok'?ac.status:bc.status};
  const {nodes,adj}=graph;
  const start='@start',end='@end';
@@ -346,12 +409,12 @@ async function loadRoute(manifest,a,b,fetchTile,{limit=48,active=()=>true,select
   if(!active())return {status:'cancelled'};
   const endpointsComplete=ordered.slice(0,required).every(k=>loaded.has(k));
   if(endpointsComplete&&loaded.size){
-   if(selections.some(Boolean)){
+   if(selections.some(Boolean)||manifest.stationAssociationClaims||manifest.stationRoutingIncidence){
     const evidence=incidenceEvidence(endpointIncidence(rows,[a,b]),available,loaded);
     if(evidence.invalid||evidence.missing.length>limit-loaded.size)return {status:'incomplete',detail:'grade-incidence-incomplete',...meta()};
     if(evidence.missing.length){if(!await addTiles(evidence.missing.slice(0,8),rows,loaded,fetchTile,active))return {status:'cancelled'};continue;}
    }
-   result=route(rows,a,b,{selections,snapshot:snapshotIdentity(manifest)});
+   result=route(rows,a,b,{selections,snapshot:snapshotIdentity(manifest),manifest});
    if(result.status==='selected-anchor-invalid')return {...result,...meta()};
    if(result.status==='ok'){
     const evidence=incidenceEvidence(result,available,loaded);
@@ -359,7 +422,7 @@ async function loadRoute(manifest,a,b,fetchTile,{limit=48,active=()=>true,select
      return {status:'incomplete',detail:'grade-incidence-incomplete',gradeConflicts:result.gradeConflicts,...meta()};
     if(!evidence.missing.length)return {...result,...meta()};
     priority=evidence.missing;
-   }else if(result.status==='attachment-ambiguous'){
+   }else if(['attachment-ambiguous','attachment-unresolved'].includes(result.status)){
     const evidence=incidenceEvidence(endpointIncidence(rows,[a,b]),available,loaded);
     if(evidence.invalid||evidence.missing.length>limit-loaded.size)
      return {status:'incomplete',detail:'grade-incidence-incomplete',gradeConflicts:result.gradeConflicts,...meta()};
@@ -376,11 +439,11 @@ async function loadRoute(manifest,a,b,fetchTile,{limit=48,active=()=>true,select
 
 /* A section must contain exactly the clicked run edge. Search both sides with
  * that edge removed and one fixed gauge, then reject intersecting approaches. */
-function section(rows,stations,clicked,point){
+function section(rows,stations,clicked,point,manifest=null){
  const graph=build(rows);
- return {...sectionGraph(graph,stations,clicked,point),gradeConflicts:graph.gradeConflicts};
+ return {...sectionGraph(graph,stations,clicked,point,manifest),gradeConflicts:graph.gradeConflicts};
 }
-function sectionGraph(graph,stations,clicked,point){
+function sectionGraph(graph,stations,clicked,point,manifest){
  const taps=graph.segments.filter(e=>key(e.w)===key(clicked)).map(e=>projection(point,e)).sort((a,b)=>a.d-b.d);
  if(!taps.length||taps[0].d>100)return {status:'clicked-edge-unavailable'};
  const tap=taps[0],edge=tap.e,budget=35000;
@@ -397,7 +460,13 @@ function sectionGraph(graph,stations,clicked,point){
  }
  for(const s of stations){
   if(!Number.isFinite(s.lat)||!Number.isFinite(s.lon)||networkScope(s.tags).blocked||metres(s,tap.p)>budget+500)continue;
-  const c=attachment(graph,s);
+  let c=manifestAttachment(graph,s,manifest);
+  // A nearby unresolved station is an ambiguity barrier, never a section terminal.
+  if(c.status==='attachment-unresolved'){
+   const provisional=attachment(graph,s);
+   if(provisional.status==='ok')c={status:'attachment-ambiguous',candidates:provisional.anchors||[provisional],sg:provisional.sg};
+   else c=provisional;
+  }
   for(const g of c.sg||gauges(s.tags?.gauge))known.add(g);
   if(c.status==='ok'){for(const x of c.anchors||[c])if(!terminal(s,{...x,proofNodes:c.proofNodes},false,c.sg))return {status:'station-inside-clicked-edge'};}
   else if(c.status==='attachment-ambiguous'){
@@ -462,7 +531,7 @@ async function loadSection(manifest,stations,clicked,point,fetchTile,{active=()=
   if(!await addTiles(cells.slice(i,i+8),rows,loaded,fetchTile,active))return {status:'cancelled'};
  while(true){
   if(!active())return {status:'cancelled'};
-  const result=section(rows,stations,clicked,point);
+  const result=section(rows,stations,clicked,point,manifest);
   if(result.status!=='ok')return {...result,loaded:loaded.size};
   const evidence=incidenceEvidence(result,available,loaded);
   if(evidence.invalid||evidence.missing.length>limit-loaded.size)

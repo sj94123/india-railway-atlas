@@ -125,9 +125,9 @@ async function offerTrackChoices(a,b,token){
  const snapshot=manifest,box=$('routeChoices');
  const result=await AtlasTopology.loadAnchorChoices(snapshot,a,b,k=>staticJSON(k+'.json'),{active:()=>token===routeVersion&&manifest===snapshot});
  if(token!==routeVersion||manifest!==snapshot||result.status!=='ok')return;
- const needs=result.choices.map(x=>x.status==='attachment-ambiguous');
+ const needs=result.choices.map(x=>['attachment-ambiguous','attachment-unresolved'].includes(x.status));
  if(!needs.some(Boolean)||result.choices.some((x,i)=>needs[i]?!x.candidates.length:x.status!=='ok'))return;
- const heading=document.createElement('p');heading.className='note';heading.textContent='Optional provisional track selection. Select a track for each ambiguous station, then use Inspect selected track on map to preview it. On a phone, reopen Tools to return to your choices. This does not verify station ownership or official routing.';box.append(heading);
+ const heading=document.createElement('p');heading.className='note';heading.textContent='Optional provisional track selection. Select a track for each unresolved or ambiguous station, then use Inspect selected track on map to preview it. On a phone, reopen Tools to return to your choices. This does not verify station ownership or official routing.';box.append(heading);
  const choices=[null,null],confirm=document.createElement('button');
  confirm.type='button';confirm.textContent='Trace selected tracks';confirm.disabled=true;
  const refresh=()=>{anchorPreview.clearLayers();choices.forEach(c=>{if(c){L.polyline(c.points,{color:'#b74a00',weight:6,interactive:false}).addTo(anchorPreview);L.circleMarker(c.point,{radius:7,color:'#b74a00',fillOpacity:1,interactive:false}).addTo(anchorPreview);}});confirm.disabled=needs.some((n,i)=>n&&!choices[i]);};
@@ -151,9 +151,9 @@ async function selectTopologyRoute(a,b,token,selections=[]){
   const r=await AtlasTopology.loadRoute(manifest,a,b,k=>staticJSON(k+'.json'),{active:()=>token===routeVersion,selections});
   if(token!==routeVersion||r.status==='cancelled')return;
   if(r.status!=='ok'){
-   const detail={'attachment-missing':'Station could not be attached within 500 m','attachment-ambiguous':'Ambiguous station attachment; no route drawn','selected-anchor-invalid':'Selected track is stale or ineligible; choose stations again','attachment-conflict':'Station node evidence conflicts; no route drawn','attachment-network-blocked':'Unsupported or conflicting station network','endpoint-neighborhood-incomplete':'Endpoint attachment neighborhoods incomplete; no route drawn','no-path':'No connected mapped node-ID path in loaded data'}[r.detail||r.status]||'No connected path';
+   const detail={'attachment-missing':'Station could not be attached within 500 m','attachment-ambiguous':'Ambiguous station attachment; no route drawn','attachment-unresolved':'No graph-backed explicit station association; automatic route unresolved','selected-anchor-invalid':'Selected track is stale or ineligible; choose stations again','attachment-conflict':'Station node evidence conflicts; no route drawn','attachment-network-blocked':'Unsupported or conflicting station network','endpoint-neighborhood-incomplete':'Endpoint attachment neighborhoods incomplete; no route drawn','no-path':'No connected mapped node-ID path in loaded data'}[r.detail||r.status]||'No connected path';
    $('routeStatus').textContent=(r.status==='incomplete'?'Search incomplete (48-tile bound); ': '')+detail+' · '+r.loaded+'/'+r.total+' tiles; no straight-line substitute. '+gradeWarning(r);
-   if(r.status==='attachment-ambiguous'||(selections.some(Boolean)&&['no-path','selected-anchor-invalid','incomplete'].includes(r.status)))await offerTrackChoices(a,b,token);
+   if(['attachment-ambiguous','attachment-unresolved'].includes(r.status)||(selections.some(Boolean)&&['no-path','selected-anchor-invalid','incomplete'].includes(r.status)))await offerTrackChoices(a,b,token);
    return;
   }
   selected=null;highlight.clearLayers();const line=L.polyline(r.points,{color:'#e49b00',weight:6,opacity:.95,interactive:false}).addTo(routeLayer);line.bringToFront();
