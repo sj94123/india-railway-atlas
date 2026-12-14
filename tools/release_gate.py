@@ -263,7 +263,8 @@ def check_compact(bundle, evidence, binding, review, raw):
             {(k,m) for k in ('positive','unresolved') for m in ('Chromium desktop','Chromium simulated touch')},
             'missing actual browser case')
     for case in cases:
-        require(case['status'] == 'observed-pass', 'failed actual browser case')
+        require(case['status'] == 'observed-pass' and case['selectedStationIds'] == case['stationIds'],
+                'failed actual browser case or wrong selected identity')
         pairs = [p for p in raw['pairs'] if [p['a'],p['b']] == case['pair'] and p['stationIds'] == case['stationIds']]
         require(len(pairs) == 1 and pairs[0].get('automatic'), 'wrong UI sample identity')
         status = pairs[0]['automatic'][0]['status']
