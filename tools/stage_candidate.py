@@ -14,6 +14,7 @@ from topology_snapshot import require, read, digest, validate
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
 from filter_railway import filter_candidate, POLICY_VERSION, EXPRESSIONS, reconcile_stop_areas
+from association_claims import station_claims
 
 PROVIDER = "https://download.geofabrik.de/asia/"
 SHA = re.compile(r"[0-9a-f]{64}")
@@ -208,6 +209,9 @@ def verify_bundle(bundle, expected_digest, *, revision, baseline_revision, allow
             and f["filtered"]["bytes"] == manifest["inputEvidence"]["filteredInputBytes"],
             "source/filter/snapshot binding mismatch")
     verify_acquisition(f)
+    require(canonical_json(manifest.get("stationAssociationClaims")) == canonical_json(station_claims(
+            f, read(bundle / "snapshot/stations.json"), read(bundle / "snapshot/station-audit.json"))),
+            "station association claim reconciliation mismatch")
     require(f["upstream"]["replicationTimestamp"] == source["replicationTimestamp"],
             "source timestamp binding mismatch")
     source_timestamp(source["filename"], source["replicationTimestamp"], binding["builtAt"])
@@ -255,6 +259,12 @@ def stage(source, checksum, name, output, revision, *, fixture=False):
     subprocess.run([sys.executable, str(ROOT / "scripts/extract.py"), str(filtered), "--topology-v2",
                     "--output", str(snapshot), "--baseline", str(ROOT / "data"),
                     "--baseline-commit", PINNED_BASELINE, *(["--fixture"] if fixture else [])], cwd=ROOT, check=True)
+    manifest_path = snapshot / "manifest.json"
+    manifest = read(manifest_path)
+    manifest["stationAssociationClaims"] = station_claims(evidence, read(snapshot / "stations.json"),
+                                                         read(snapshot / "station-audit.json"))
+    manifest_path.unlink()
+    write(manifest_path, manifest)
     overview, metrics = validate(snapshot, allow_prototype=True, allow_fixture=fixture, check_overview=False,
                                  filtered_input=filtered, baseline=ROOT / "data", baseline_commit=PINNED_BASELINE)
     write(snapshot / "overview.json", overview)

@@ -14,6 +14,7 @@ sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1] / "tools"))
 from stage_candidate import (PINNED_BASELINE, source_urls, provider_checksum, md5, inventory, write,
                              verify_bundle, expected_files, digest, canonical_json)
 from filter_railway import EXPRESSIONS, reconcile_stop_areas
+from association_claims import station_claims
 
 class Candidate(unittest.TestCase):
     def test_provider(self):
@@ -30,6 +31,42 @@ class Candidate(unittest.TestCase):
             p = pathlib.Path(tmp) / "bytes"
             p.write_bytes(b"abc")
             self.assertEqual(md5(p), "900150983cd24fb0d6963f7d28e17f72")
+
+    def test_explicit_claims_are_not_anchors(self):
+        stations = [{"id":1,"osm_type":"node"},{"id":"osm-way-1","osm_type":"way"}]
+        audit = {"duplicate_representations_removed":[]}
+        rel = {"id":7,"version":2,"type":"r","tags":{"type":"public_transport","public_transport":"stop_area","train":"yes"},
+               "members":[{"type":"n","id":1,"role":"station"},{"type":"n","id":2,"role":"stop_entry_only"}]}
+        members = {"n1":{"type":"n","id":1,"version":1,"tags":{"railway":"station"},"location":[77,22]},
+                   "n2":{"type":"n","id":2,"version":3,"tags":{"public_transport":"stop_position","train":"yes"},"location":[77,22]},
+                   "w1":{"type":"w","id":1,"version":1,"tags":{"railway":"station"},"nodes":[1,2]}}
+        def claims(relations, members=members, stations=stations, audit=audit):
+            rs = {r["id"]:r for r in relations}
+            required = {m["type"]+str(m["id"]) for r in relations for m in r["members"]}
+            records = {k:v for k,v in members.items() if k in required}
+            e = {"upstream":{"sha256":"a"*64},"filtered":{"sha256":"b"*64},
+                 "stopAreaInventory":reconcile_stop_areas(rs,rs,records,records)}
+            return station_claims(e,stations,audit)
+        report = claims([rel])
+        self.assertEqual(report["counts"],{"explicit-claim-pending-incidence":1})
+        self.assertNotIn("osm-way-1",report["stations"])
+        self.assertFalse(report["createsGraphEdges"])
+        self.assertFalse(report["officialVerification"])
+        row = report["stations"]["1"]
+        self.assertEqual(row["claims"][0]["stopMembers"][0]["role"],"stop_entry_only")
+        self.assertNotIn("anchors",row)
+        other = copy.deepcopy(rel);other["id"]=8;other["members"][0]["type"]="w"
+        result = claims([rel,other])
+        self.assertEqual(result["counts"],{"unresolved":2})
+        self.assertIn("multiple-relation-stop-claim",result["stations"]["1"]["reasons"])
+        result = claims([rel],stations=stations[1:],audit={"duplicate_representations_removed":[{"removed":1,"kept":"osm-way-1"}]})
+        self.assertIn("unreviewed-dedup-alias",result["stations"]["osm-way-1"]["reasons"])
+        for tags, reason in [({"bus":"yes"},"mode-unresolved-or-mixed"),({"type":"route"},"invalid-relation-type")]:
+            bad = copy.deepcopy(rel);bad["tags"].update(tags)
+            self.assertIn(reason,claims([bad])["stations"]["1"]["reasons"])
+        result = claims([rel],members={"n1":members["n1"]})
+        self.assertIn("missing-source-member",result["stations"]["1"]["reasons"])
+        self.assertEqual(claims([rel],stations=[])["unmappedRelationCount"],1)
 
     def test_binding_integrity_only(self):
         # Synthetic metadata exercises the preflight, not a real staging run.
@@ -64,6 +101,12 @@ class Candidate(unittest.TestCase):
                     "upstream":{"url":url,"sha256":sha,"bytes":22,"replicationTimestamp":"2026-12-10T00:00:00Z"},
                     "filtered":{"sha256":filt,"bytes":11}}
             replace(root/"filter-evidence.json",filter_evidence)
+            stations = [{"id":1,"osm_type":"node"}]
+            audit = {"duplicate_representations_removed":[]}
+            replace(snap/"stations.json",stations)
+            replace(snap/"station-audit.json",audit)
+            m["stationAssociationClaims"] = station_claims(filter_evidence,stations,audit)
+            replace(snap/"manifest.json",m)
             replace(root/"source-validation.json",{"externalSourceWays":{},"stations":1})
             replace(root/"coverage.json",{"baselineCommit":base_rev,"baselineSha256":{k:v for k,v in base.items()
                    if k in ("manifest.json","20_75.json")}})
@@ -83,7 +126,15 @@ class Candidate(unittest.TestCase):
             (snap/"stations.json").write_text("modified")
             with self.assertRaisesRegex(ValueError,"hash mismatch"):
                 verify()
-            (snap/"stations.json").write_text("{}")
+            replace(snap/"stations.json",stations)
+            # Rebound manifest cannot invent association evidence.
+            bad_manifest = copy.deepcopy(m)
+            bad_manifest["stationAssociationClaims"]["relationCount"] = 99
+            replace(snap/"manifest.json",bad_manifest)
+            binding["files"]=inventory(root);replace(path,binding)
+            with self.assertRaisesRegex(ValueError,"station association claim reconciliation mismatch"):
+                verify_bundle(root,digest(path),revision=rev,baseline_revision=base_rev)
+            replace(snap/"manifest.json",m)
             # Rebind file and binding digests for every semantic adversary.
             # A hash mismatch alone must not be the reason for rejection.
             def reject(change, message):
@@ -132,12 +183,15 @@ class StagingIntegration(unittest.TestCase):
             with osmium.SimpleWriter(str(raw)) as writer:
                 for nid in range(1, 7):
                     tags = ({"railway":"station", "name":"Synthetic endpoint "+str(nid), "ref":"FIX"+str(nid)}
-                            if nid in (1, 3) else {})
-                    writer.add_node(osmium.osm.mutable.Node(id=nid, location=(77.0+nid*.001,22.0), tags=tags))
+                            if nid in (1, 3) else {"public_transport":"stop_position","train":"yes"} if nid == 2 else {})
+                    writer.add_node(osmium.osm.mutable.Node(id=nid, version=1, location=(77.0+nid*.001,22.0), tags=tags))
                 for wid, nodes, tags in [(101,[1,2,3],{"railway":"rail","gauge":"1676"}),
                                          (102,[3,4],{"disused:railway":"rail"}),
                                          (103,[5,6],{"highway":"residential"})]:
                     writer.add_way(osmium.osm.mutable.Way(id=wid,nodes=nodes,tags=tags))
+                writer.add_relation(osmium.osm.mutable.Relation(id=701,version=1,
+                    tags={"type":"public_transport","public_transport":"stop_area","train":"yes"},
+                    members=[("n",1,"station"),("n",2,"stop")]))
             subprocess.run(["osmium","cat",str(raw),"-o",str(source),
                             "--output-header=osmosis_replication_timestamp=2020-01-02T03:04:05Z"],check=True)
             checksum = tmp / "local.md5"
@@ -174,6 +228,8 @@ class StagingIntegration(unittest.TestCase):
             self.assertFalse(binding["source"]["providerMd5Verified"])
             self.assertTrue(binding["source"]["localFixtureChecksumVerified"])
             self.assertEqual(manifest["stations"],2)
+            self.assertEqual(manifest["stationAssociationClaims"]["counts"],{"explicit-claim-pending-incidence":1})
+            self.assertEqual(manifest["stationAssociationClaims"]["stations"]["1"]["claims"][0]["stopMembers"][0]["nodeId"],"2")
             self.assertEqual(validation["externalSourceWays"]["includedWays"],2)
             self.assertEqual(coverage["candidateMappedWayCount"],2)
             self.assertEqual(coverage["baselineWayCount"],62856)
