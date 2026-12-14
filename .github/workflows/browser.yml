@@ -104,7 +104,8 @@ jobs:
     # Manual, exact candidate branch only. Never PR/push/schedule or main.
     if: github.event.repository.private == false && github.event_name == 'workflow_dispatch' && inputs.mode == 'stage' && github.ref == 'refs/heads/dev-raw-stop-incidence'
     runs-on: ubuntu-24.04
-    timeout-minutes: 45
+    # #72 sustained ~0.505 MB/s; keep ~45 minutes for generation and review.
+    timeout-minutes: 120
     concurrency:
       group: railway-candidate-staging
       cancel-in-progress: false
@@ -157,10 +158,11 @@ jobs:
           cd "$RUNNER_TEMP"
           base=https://download.geofabrik.de/asia
           export SOURCE_NAME base ATLAS_REPO="$GITHUB_WORKSPACE"
-          /usr/bin/time -v timeout --kill-after=5s 1495s bash -euc '
+          # Bound checksum and bulk transfer together; do not restart the large transfer.
+          /usr/bin/time -v timeout --kill-after=5s 4500s bash -euc '
             (ulimit -f 64; curl --fail --proto "=https" --proto-redir "=https" --location --retry 2 --retry-max-time 60 --max-time 60 --max-filesize 65536 "$base/$SOURCE_NAME.md5" -o provider.md5)
             PYTHONPATH="$ATLAS_REPO/tools" python -c "from stage_candidate import provider_checksum; import os,pathlib; print(provider_checksum(pathlib.Path(\"provider.md5\").read_text(encoding=\"ascii\"),os.environ[\"SOURCE_NAME\"]))"
-            (ulimit -f 2097152; curl --fail --proto "=https" --proto-redir "=https" --location --retry 2 --retry-max-time 1400 --max-time 1400 --max-filesize 2147483648 "$base/$SOURCE_NAME" -o "$SOURCE_NAME")
+            (ulimit -f 2097152; curl --fail --proto "=https" --proto-redir "=https" --location --retry 0 --max-time 4380 --max-filesize 2147483648 "$base/$SOURCE_NAME" -o "$SOURCE_NAME")
           '
           test "$(stat -c %s provider.md5)" -le 65536
           test "$(stat -c %s "$SOURCE_NAME")" -le 2147483648
