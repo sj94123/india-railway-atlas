@@ -11,7 +11,7 @@ from pathlib import Path
 
 CAP = 200 * 1024**2
 REPO = 'sj94123/india-railway-atlas'
-CANDIDATE = '49ad193e11c2a82efcd842cd0972e46a1aed8153'
+CANDIDATE = 'a2835f2fde91b30a8cd92645c687e25a7c7cac54'
 BASELINE = '7a6e8504d40702ac2afa7b52cb787f3681dac608'
 BRANCH = 'dev-raw-stop-incidence'
 WORKFLOW = 449696118
