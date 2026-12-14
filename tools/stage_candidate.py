@@ -3,6 +3,7 @@ import argparse
 import datetime
 import hashlib
 import json
+import math
 import pathlib
 import re
 import subprocess
@@ -12,7 +13,7 @@ from railway_coverage import PINNED_BASELINE, git, pinned_files, verified_bytes,
 from topology_snapshot import require, read, digest, validate
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
-from filter_railway import filter_candidate
+from filter_railway import filter_candidate, POLICY_VERSION, EXPRESSIONS, reconcile_stop_areas
 
 PROVIDER = "https://download.geofabrik.de/asia/"
 SHA = re.compile(r"[0-9a-f]{64}")
@@ -88,6 +89,91 @@ def expected_files(manifest, *, fixture=False):
             "provider.md5", "filter-evidence.json", "source-validation.json", "coverage.json"}
 
 
+def canonical_json(value):
+    return json.dumps(value, sort_keys=True, separators=(",", ":"), allow_nan=False)
+
+
+def verify_acquisition(evidence):
+    """Reconcile retained direct-member evidence, not independent raw PBF proof."""
+    policy = {"version": POLICY_VERSION, "expressions": list(EXPRESSIONS),
+              "includeReferencedObjects": True, "role": "broad-acquisition",
+              "eligibleOutputPolicyVersion": 2}
+    require(POLICY_VERSION == 3 and type(evidence.get("schemaVersion")) is int
+            and evidence["schemaVersion"] == 1
+            and canonical_json(evidence.get("policy")) == canonical_json(policy),
+            "acquisition policy v3 mismatch")
+    require(evidence.get("policySha256") == hashlib.sha256(
+        canonical_json(policy).encode()).hexdigest(), "acquisition policy digest mismatch")
+
+    inv = evidence.get("stopAreaInventory")
+    require(type(inv) is dict and type(inv.get("relations")) is list
+            and type(inv.get("memberInventory")) is dict, "missing stop-area inventory")
+
+    def identifier(value):
+        return type(value) is int and value > 0
+
+    def member_ref(row):
+        require(type(row) is dict and set(row) == {"type", "id", "role"}
+                and row["type"] in ("n", "w", "r") and identifier(row["id"])
+                and type(row["role"]) is str, "invalid typed stop-area member reference")
+        return row["type"] + str(row["id"])
+
+    def record(row, kind):
+        geometry = {"n": "location", "w": "nodes", "r": "members"}[kind]
+        require(type(row) is dict and set(row) == {"type", "id", "version", "tags", geometry}
+                and row["type"] == kind and identifier(row["id"])
+                and type(row["version"]) is int and row["version"] >= 0
+                and type(row["tags"]) is dict
+                and all(type(k) is str and type(v) is str for k, v in row["tags"].items()),
+                "invalid stop-area source record")
+        if kind == "r":
+            require(type(row[geometry]) is list, "invalid relation member list")
+            for member in row[geometry]:
+                member_ref(member)
+        elif kind == "w":
+            require(type(row[geometry]) is list and all(identifier(n) for n in row[geometry]),
+                    "invalid member way node references")
+        else:
+            loc = row[geometry]
+            require(loc is None or (type(loc) is list and len(loc) == 2
+                    and all(type(x) in (int, float) and math.isfinite(x) for x in loc)
+                    and -180 <= loc[0] <= 180 and -90 <= loc[1] <= 90),
+                    "invalid member node location")
+
+    relations = {}
+    requested = set()
+    for row in inv["relations"]:
+        record(row, "r")
+        rid = row["id"]
+        require(row["tags"].get("public_transport") == "stop_area"
+                and rid not in relations, "duplicate or non-stop-area relation")
+        relations[rid] = row
+        requested.update(member_ref(member) for member in row["members"])
+
+    members = inv["memberInventory"]
+    for key, row in members.items():
+        require(type(key) is str and key in requested and key[0] in "nwr",
+                "unrequested typed stop-area member")
+        record(row, key[0])
+        require(key == row["type"] + str(row["id"]), "typed member key mismatch")
+        if row["type"] == "r" and row["id"] in relations:
+            require(canonical_json(row) == canonical_json(relations[row["id"]]),
+                    "conflicting stop-area relation/member record")
+        if row["type"] == "r" and row["tags"].get("public_transport") == "stop_area":
+            require(row["id"] in relations, "member stop-area absent from relation inventory")
+    # A retained relation is known to exist even if it is itself a direct member.
+    require(all("r" + str(rid) not in requested or "r" + str(rid) in members
+                for rid in relations), "known stop-area relation missing from member inventory")
+
+    # Recalculate every denominator, ordered role/missing-reference summary and
+    # mode signal from the retained rows. This validates internal consistency,
+    # not authenticity/completeness of a coherently rewritten upstream inventory.
+    expected = reconcile_stop_areas(relations, relations, members, members)
+    require(canonical_json(inv) == canonical_json(expected),
+            "stop-area inventory reconciliation mismatch")
+    return inv
+
+
 def verify_bundle(bundle, expected_digest, *, revision, baseline_revision, allow_fixture=False):
     """Integrity preflight, not an authorization or graph acceptance."""
     require(SHA.fullmatch(expected_digest) and REV.fullmatch(revision)
@@ -121,6 +207,7 @@ def verify_bundle(bundle, expected_digest, *, revision, baseline_revision, allow
             and f["filtered"]["sha256"] == manifest["inputEvidence"]["filteredInputSha256"]
             and f["filtered"]["bytes"] == manifest["inputEvidence"]["filteredInputBytes"],
             "source/filter/snapshot binding mismatch")
+    verify_acquisition(f)
     require(f["upstream"]["replicationTimestamp"] == source["replicationTimestamp"],
             "source timestamp binding mismatch")
     source_timestamp(source["filename"], source["replicationTimestamp"], binding["builtAt"])

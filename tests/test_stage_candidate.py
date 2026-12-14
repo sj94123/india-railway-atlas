@@ -1,3 +1,5 @@
+import copy
+import hashlib
 import json
 import os
 import pathlib
@@ -10,7 +12,8 @@ import unittest
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1] / "tools"))
 from stage_candidate import (PINNED_BASELINE, source_urls, provider_checksum, md5, inventory, write,
-                             verify_bundle, expected_files, digest)
+                             verify_bundle, expected_files, digest, canonical_json)
+from filter_railway import EXPRESSIONS, reconcile_stop_areas
 
 class Candidate(unittest.TestCase):
     def test_provider(self):
@@ -47,8 +50,20 @@ class Candidate(unittest.TestCase):
             def replace(path,obj):
                 path.unlink(); write(path,obj)
             replace(snap/"manifest.json",m)
-            replace(root/"filter-evidence.json",{"fixture":False,"upstream":{"url":url,"sha256":sha,"bytes":22,"replicationTimestamp":"2026-12-10T00:00:00Z"},
-                    "filtered":{"sha256":filt,"bytes":11}})
+            # Synthetic direct member, typed-ID namespace, and an explicitly missing source ref.
+            policy = {"version":3,"expressions":list(EXPRESSIONS),"includeReferencedObjects":True,
+                      "role":"broad-acquisition","eligibleOutputPolicyVersion":2}
+            rel = {"type":"r","id":1,"version":2,"tags":{"type":"public_transport","public_transport":"stop_area"},
+                   "members":[{"type":"n","id":1,"role":"stop"},{"type":"w","id":1,"role":"platform"},
+                              {"type":"n","id":9,"role":"stop_exit_only"}]}
+            members = {"n1":{"type":"n","id":1,"version":1,"tags":{"train":"yes"},"location":[77.0,22.0]},
+                       "w1":{"type":"w","id":1,"version":1,"tags":{"bus":"yes"},"nodes":[1,2]}}
+            filter_evidence = {"schemaVersion":1,"fixture":False,"policy":policy,
+                    "policySha256":hashlib.sha256(canonical_json(policy).encode()).hexdigest(),
+                    "stopAreaInventory":reconcile_stop_areas({1:rel},{1:rel},members,members),
+                    "upstream":{"url":url,"sha256":sha,"bytes":22,"replicationTimestamp":"2026-12-10T00:00:00Z"},
+                    "filtered":{"sha256":filt,"bytes":11}}
+            replace(root/"filter-evidence.json",filter_evidence)
             replace(root/"source-validation.json",{"externalSourceWays":{},"stations":1})
             replace(root/"coverage.json",{"baselineCommit":base_rev,"baselineSha256":{k:v for k,v in base.items()
                    if k in ("manifest.json","20_75.json")}})
@@ -69,6 +84,34 @@ class Candidate(unittest.TestCase):
             with self.assertRaisesRegex(ValueError,"hash mismatch"):
                 verify()
             (snap/"stations.json").write_text("{}")
+            # Rebind file and binding digests for every semantic adversary.
+            # A hash mismatch alone must not be the reason for rejection.
+            def reject(change, message):
+                bad = copy.deepcopy(filter_evidence)
+                change(bad)
+                replace(root/"filter-evidence.json",bad)
+                binding["files"]=inventory(root);replace(path,binding)
+                with self.assertRaisesRegex(ValueError,message):
+                    verify_bundle(root,digest(path),revision=rev,baseline_revision=base_rev)
+            reject(lambda e:e.pop("policy"),"acquisition policy v3 mismatch")
+            def old_policy(e):
+                e["policy"]["version"]=2
+                e["policySha256"]=hashlib.sha256(canonical_json(e["policy"]).encode()).hexdigest()
+            reject(old_policy,"acquisition policy v3 mismatch")
+            reject(lambda e:e.update(policySha256="0"*64),"acquisition policy digest mismatch")
+            reject(lambda e:e.pop("stopAreaInventory"),"missing stop-area inventory")
+            reject(lambda e:e["stopAreaInventory"].update(filteredRelationCount=0),"inventory reconciliation mismatch")
+            reject(lambda e:e["stopAreaInventory"].update(rawTypedMemberCount=True),"inventory reconciliation mismatch")
+            reject(lambda e:e["stopAreaInventory"]["coverageCategories"].update({"train-only-signal":1}),"inventory reconciliation mismatch")
+            reject(lambda e:e["stopAreaInventory"]["relationSummaries"][0].update(missingFromSource=[]),"inventory reconciliation mismatch")
+            reject(lambda e:e["stopAreaInventory"]["memberInventory"].pop("w1"),"inventory reconciliation mismatch")
+            reject(lambda e:e["stopAreaInventory"]["memberInventory"]["n1"].update(id=2),"typed member key mismatch")
+            reject(lambda e:e["stopAreaInventory"]["relations"][0]["members"].reverse(),"inventory reconciliation mismatch")
+            reject(lambda e:e["stopAreaInventory"]["relations"].append(rel),"duplicate or non-stop-area relation")
+            reject(lambda e:e["stopAreaInventory"]["memberInventory"].update(n2=members["n1"]),"unrequested typed stop-area member")
+            replace(root/"filter-evidence.json",filter_evidence)
+            binding["files"]=inventory(root);replace(path,binding)
+            verify_bundle(root,digest(path),revision=rev,baseline_revision=base_rev)
             m["fixture"]=True
             replace(snap/"manifest.json",m)
             binding["files"]=inventory(root);replace(path,binding)
