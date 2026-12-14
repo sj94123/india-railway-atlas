@@ -249,10 +249,11 @@ async function main(){
    for(const [x,y] of [[a,b],[b,a]]){
     const source=new Map();
     const r=await T.loadRoute(manifest,x,y,async k=>{const rows=await tile(k);for(const w of T.unique(rows)){const key=T.key(w),old=source.get(key);if(old)assert.equal(digest(old),digest(w),'conflicting tile copies');else source.set(key,w);}return rows;});
-    row.automatic.push(summary(r,source));
+    const result=summary(r,source);row.automatic.push(result);
     if(r.status==='ok'&&!row.routeMidpointSection){
-     const w=r.ways[Math.floor(r.ways.length/2)],i=Math.floor((w.geometry.length-1)/2),p=w.geometry[i],q=w.geometry[i+1],at={lat:(p.lat+q.lat)/2,lon:(p.lon+q.lon)/2};
-     row.routeMidpointSection={clicked:edge(w,i),point:at,...sectionSummary(await T.loadSection(manifest,stations,w,at,tile))};
+     const i=Math.floor(r.ways.length/2),w=r.ways[i],p=r.points[i],q=r.points[i+1],at={lat:(p[0]+q[0])/2,lon:(p[1]+q[1])/2};
+     // Probe the traversed step, not an arbitrary middle vertex of its full source run.
+     row.routeMidpointSection=result.edges[i]?{clicked:result.edges[i],point:at,...sectionSummary(await T.loadSection(manifest,stations,w,at,tile))}:{status:'midpoint-source-edge-unreconciled',point:at,individualSegmentFallbackExpected:null};
     }
    }
    const [f,r]=row.automatic;
