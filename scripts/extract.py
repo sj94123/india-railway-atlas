@@ -1,3 +1,4 @@
+import re
 """Extract OSM railway ways and stations into static, spatially partitioned JSON."""
 import osmium, json, math, pathlib, collections, datetime, sys, argparse, copy, hashlib
 parser=argparse.ArgumentParser()
@@ -53,11 +54,17 @@ counts=collections.Counter()
 topology_audit=collections.Counter()
 way_audit={}
 excluded_way_ids={}
+
+def restriction_tags(t):
+    return {k:v for k,v in dict(t).items() if re.search('^(?:access|oneway|direction|train|rail|railway:(?:access|direction|preferred_direction|bidirectional|oneway)|vehicle|motor_vehicle|foot|bicycle|horse|motorcar|motorcycle|bus|psv|hgv|goods|taxi|tram|light_rail|subway|freight|passenger)(?::|$)',k) or re.search('(?:^|:)(?:conditional|forward|backward)$',k)}
+
 def tags(t):
     keys=("name","ref","railway:ref","railway","tracks","gauge","electrified","voltage","frequency","maxspeed","service","construction","proposed","construction:railway","proposed:railway","usage","station","public_transport","network","operator","name:en","railway:station_category")
     if args.topology_v2:
         keys+=("bridge","tunnel","layer","disused","abandoned","disused:railway","abandoned:railway")
-    return {k:t[k] for k in keys if k in t}
+    result = {k:t[k] for k in keys if k in t}
+    if args.topology_v2:result.update(restriction_tags(t))
+    return result
 
 def v2_exclusion(t):
     """Broad acquisition is not eligibility. Preserve raw lifecycle tags on eligible rail.
@@ -261,7 +268,7 @@ write(out/"stations.json",stations)
 print("Station audit:",json.dumps({k:v for k,v in audit.items() if k in ("previous_records","raw_station_sources","invalid_locations","final_records")}),"Area records retained:",len(recovered),"Ambiguous codes:",len(audit["ambiguous_codes"]))
 manifest={"source":"Geofabrik India OpenStreetMap extract","license":"ODbL-1.0","generated":datetime.datetime.now(datetime.timezone.utc).isoformat(),"cells":sorted(tiles),"stations":len(stations),"ways":dict(counts)}
 if args.topology_v2:
-    manifest.update(topologySchemaVersion=2,topologyAudit=dict(topology_audit),prototype=True,fixture=args.fixture)
+    manifest.update(restrictionEvidenceVersion=1,topologySchemaVersion=2,topologyAudit=dict(topology_audit),prototype=True,fixture=args.fixture)
     manifest["railEligibility"]={"version":2,"excludedWayIds":excluded_way_ids,
         "excludedCategories":dict(collections.Counter(excluded_way_ids.values()))}
     manifest["inputEvidence"]={"filteredInputSha256":digest(args.input),"filteredInputBytes":pathlib.Path(args.input).stat().st_size}

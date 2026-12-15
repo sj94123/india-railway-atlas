@@ -1,5 +1,10 @@
+import re
 """Audit all raw ways incident on explicit stop nodes; never resolve anchors."""
 from collections import Counter
+
+
+def restriction_tags(t):
+    return {k:v for k,v in dict(t).items() if re.search('^(?:access|oneway|direction|train|rail|railway:(?:access|direction|preferred_direction|bidirectional|oneway)|vehicle|motor_vehicle|foot|bicycle|horse|motorcar|motorcycle|bus|psv|hgv|goods|taxi|tram|light_rail|subway|freight|passenger)(?::|$)',k) or re.search('(?:^|:)(?:conditional|forward|backward)$',k)}
 
 GRAPH_TAGS = 'railway service gauge network operator station construction proposed disused abandoned construction:railway proposed:railway disused:railway abandoned:railway bridge tunnel layer'.split()
 
@@ -162,6 +167,8 @@ def checked_incidence(report, inventory, claims, stations, way_audit, graph_rows
             r = entry[1]
             need(all(r['tags'].get(k) == way.get('tags', {}).get(k) for k in GRAPH_TAGS),
                  'raw/graph classification tag mismatch')
+            need(restriction_tags(r['tags']) == restriction_tags(way.get('tags', {})),
+                 'raw/graph restriction tag mismatch')
             if offset:
                 need(str(r['previousNode']) == geom[offset-1]['nodeId'], 'graph previous node mismatch')
             if offset+1 < len(geom):

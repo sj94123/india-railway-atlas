@@ -81,6 +81,10 @@ def retained_changes(old, current):
 
 
 # Explicit v2 station projection; independent of extractor module/import side effects.
+
+def restriction_tags(t):
+    return {k:v for k,v in dict(t).items() if re.search('^(?:access|oneway|direction|train|rail|railway:(?:access|direction|preferred_direction|bidirectional|oneway)|vehicle|motor_vehicle|foot|bicycle|horse|motorcar|motorcycle|bus|psv|hgv|goods|taxi|tram|light_rail|subway|freight|passenger)(?::|$)',k) or re.search('(?:^|:)(?:conditional|forward|backward)$',k)}
+
 SOURCE_STATION_TAGS = (
     "name","ref","railway:ref","railway","tracks","gauge","electrified","voltage",
     "frequency","maxspeed","service","construction","proposed","construction:railway",
@@ -146,6 +150,7 @@ def source_way_check(records, way_audit):
         require(key in way_audit, f"independent source way missing from audit {key}")
         included[category] += 1
         projected = {k: t[k] for k in SOURCE_STATION_TAGS if k in t}
+        projected.update(restriction_tags(t))
         missing, ranges, run = [], [], []
 
         def flush():
@@ -189,7 +194,7 @@ def enumerate_source_stations(path, check_way=None):
     candidates, emitted, rejected = {}, {}, {}
 
     def projection(obj):
-        return {key: obj.tags[key] for key in SOURCE_STATION_TAGS if key in obj.tags}
+        return {**{key: obj.tags[key] for key in SOURCE_STATION_TAGS if key in obj.tags},**restriction_tags(obj.tags)}
 
     class Source(osmium.SimpleHandler):
         def record(self, obj, kind):
@@ -348,6 +353,7 @@ def validate(root, *, allow_prototype=False, allow_fixture=False, check_overview
     root = pathlib.Path(root)
     manifest = read(root / "manifest.json")
     require(manifest.get("topologySchemaVersion") == 2, "expected v2 manifest")
+    require(manifest.get("restrictionEvidenceVersion") == 1, "missing restriction source evidence version")
     require(type(manifest.get("prototype")) is bool and type(manifest.get("fixture")) is bool,
             "explicit prototype and fixture flags required")
     require(allow_prototype and manifest["prototype"], "v2 promotion not implemented; isolated prototype only")
