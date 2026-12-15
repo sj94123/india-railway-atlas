@@ -20,17 +20,17 @@ on:
     inputs:
       mode:
         type: choice
-        options: [test, stage]
+        options: [test, stage, source-evidence]
         default: test
       source_name:
-        description: 'Exact dated Geofabrik India PBF filename (stage only)'
+        description: 'Exact dated Geofabrik India PBF filename (stage/source-evidence)'
         type: string
       free_storage_confirmed:
         description: 'Owner verified existing free artifact/Packages headroom of at least 200 MiB; no paid usage'
         type: boolean
         default: false
       candidate_sha:
-        description: 'Exact reviewed candidate commit (stage only)'
+        description: 'Exact reviewed candidate commit (stage/source-evidence)'
         type: string
 permissions:
   contents: read
@@ -99,6 +99,77 @@ jobs:
           node tests/browser.cjs
           node tests/topology_browser.cjs
           node tests/fresh_snapshot_browser_fixture.cjs
+
+  source_evidence:
+    # Review-only. Explicit dispatch and exact review branch; never PR/push/schedule.
+    if: github.event.repository.private == false && github.event_name == 'workflow_dispatch' && inputs.mode == 'source-evidence' && github.ref == 'refs/heads/dev-source-evidence-74'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    concurrency:
+      group: railway-candidate-staging
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Verify explicit reviewed revision, exact source, free storage and runner capacity
+        env:
+          CANDIDATE_SHA: ${{ inputs.candidate_sha }}
+          SOURCE_NAME: ${{ inputs.source_name }}
+          FREE_STORAGE_CONFIRMED: ${{ inputs.free_storage_confirmed }}
+        run: |
+          set -euo pipefail
+          test "$CANDIDATE_SHA" = "$(git rev-parse HEAD)"
+          test "$CANDIDATE_SHA" = "$GITHUB_SHA"
+          test "$SOURCE_NAME" = india-261213.osm.pbf
+          python tools/stage_resources.py preflight "$RUNNER_TEMP"
+      - name: Run diagnostic fixtures before acquiring source or installing tooling
+        run: |
+          set -euo pipefail
+          PYTHONPATH=tools python tests/test_source_evidence_74.py -v
+      - name: Install pinned tooling and require actual synthetic PBF replay
+        run: |
+          set -euo pipefail
+          sudo apt-get update -q
+          sudo apt-get install -y osmium-tool
+          python -m pip install osmium==4.4.0
+          PYTHONPATH=tools REQUIRE_REAL_PBF=1 python tests/test_source_evidence_74.py -v
+      - name: Download only exact #74 source and provider checksum over HTTPS
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          base=https://download.geofabrik.de/asia
+          SOURCE_NAME=india-261213.osm.pbf
+          export base SOURCE_NAME
+          /usr/bin/time -v timeout --kill-after=5s 4500s bash -euc '
+            (ulimit -f 64; curl --fail --proto "=https" --proto-redir "=https" --location --retry 0 --max-time 60 --max-filesize 65536 "$base/$SOURCE_NAME.md5" -o source74.md5)
+            test "$(stat -c %s source74.md5)" -le 65536
+            python -c "import pathlib,re; s=pathlib.Path(\"source74.md5\").read_text(encoding=\"ascii\"); assert re.fullmatch(r\"422813601a8e86afa94d1670004da35a [ *]india-261213\.osm\.pbf\r?\n?\",s), \"unexpected provider checksum\""
+            (ulimit -f 2097152; curl --fail --proto "=https" --proto-redir "=https" --location --retry 0 --max-time 4380 --max-filesize 2147483648 "$base/$SOURCE_NAME" -o "$SOURCE_NAME")
+          '
+          test "$(stat -c %s "$SOURCE_NAME")" -le 2147483648
+      - name: Verify both digests and header then collect bounded raw source evidence
+        run: |
+          set -euo pipefail
+          /usr/bin/time -v python tools/source_evidence_74.py "$RUNNER_TEMP/india-261213.osm.pbf" "$RUNNER_TEMP/source74.md5" "$RUNNER_TEMP/source74-evidence" "$GITHUB_SHA"
+          cd "$RUNNER_TEMP/source74-evidence"
+          sha256sum -c SHA256SUMS
+          test "$(($(stat -c %s source-evidence.json)+$(stat -c %s SHA256SUMS)))" -le 5242880
+      - uses: actions/upload-artifact@v4
+        if: success() && inputs.free_storage_confirmed == true
+        with:
+          name: railway-74-source-diagnostic-not-accepted
+          path: ${{ runner.temp }}/source74-evidence/
+          retention-days: 1
+          if-no-files-found: error
+      - name: Fail closed on incomplete typed source references (preserve diagnostic)
+        run: |
+          set -euo pipefail
+          python -c 'import json,os,pathlib; x=json.loads((pathlib.Path(os.environ["RUNNER_TEMP"])/"source74-evidence/source-evidence.json").read_text()); assert x["completeWithinScope"] is True, "incomplete typed source evidence; no attachment accepted"'
+      - name: Report final free disk
+        if: always()
+        run: df -h "$RUNNER_TEMP"
 
   stage:
     # Manual, exact candidate branch only. Never PR/push/schedule or main.
