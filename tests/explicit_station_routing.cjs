@@ -12,7 +12,7 @@ const s=(id,x)=>({id,osm_type:'node',lat:22,lon:77+x,tags:{railway:'station',ope
 const a=s(100,.002),b=s(200,.004),sha='a'.repeat(64),filt='b'.repeat(64);
 const claim=(station,n)=>({status:'explicit-claim-pending-incidence',claims:[{reasons:[],stationMembers:[{sourceId:String(station.id),type:'node',role:'station',tags:station.tags}],stopMembers:[{nodeId:String(n),role:'stop',tags:{railway:'stop'},location:[station.lon,station.lat]}]}]});
 const raw=(i)=>({wayId:10,nodeIndex:i,previousNode:i,nextNode:i+2,tags:{...tags}});
-const manifest={topologySchemaVersion:2,generated:'2026-12-14T00:00:00Z',cells:['22_77'],inputEvidence:{filteredInputSha256:filt},stationAssociationClaims:{schemaVersion:1,sourceSha256:sha,filteredInputSha256:filt,stations:{100:claim(a,2),200:claim(b,3)}},stationRoutingIncidence:{schemaVersion:1,sourceSha256:sha,filteredInputSha256:filt,nodes:{2:[raw(1)],3:[raw(2)]}}};
+const manifest={topologySchemaVersion:2,restrictionEvidenceVersion:1,fixture:true,generated:'2026-12-14T00:00:00Z',cells:['22_77'],inputEvidence:{filteredInputSha256:filt},stationAssociationClaims:{schemaVersion:1,sourceSha256:sha,filteredInputSha256:filt,stations:{100:claim(a,2),200:claim(b,3)}},stationRoutingIncidence:{schemaVersion:1,sourceSha256:sha,filteredInputSha256:filt,nodes:{2:[raw(1)],3:[raw(2)]}}};
 const copy=x=>JSON.parse(JSON.stringify(x));
 const run=m=>topology.route([w],a,b,{manifest:m});
 let r=run(manifest);
@@ -33,7 +33,7 @@ for(const mutate of [
  m=>m.stationRoutingIncidence.filteredInputSha256='c'.repeat(64)
 ]){const m=copy(manifest);mutate(m);assert.equal(run(m).status,'attachment-unresolved');}
 const no=copy(manifest);delete no.stationAssociationClaims.stations[100];
-const legacy=topology.route([w],a,b);assert.equal(legacy.status,'ok');
+const legacy=topology.route([w],a,b);assert.equal(legacy.status,'restriction-evidence-unverified');
 async function loaders(){
  const fetch=async()=>[w];
  const pass=await topology.loadRoute(manifest,a,b,fetch);assert.equal(pass.status,'ok');

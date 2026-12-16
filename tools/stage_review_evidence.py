@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 from stage_candidate import PINNED_BASELINE, ROOT, digest, read, require, verify_bundle, write
 from topology_snapshot import validate
+from restriction_parity import scan, reconcile, verify_resource_binding
 from stage_resources import BUNDLE_CAP, bundle_bytes, confirmed
 
 def source_review(bundle, filtered, out, revision, *, fixture=False):
@@ -19,6 +20,14 @@ def source_review(bundle, filtered, out, revision, *, fixture=False):
                           baseline=ROOT / "data", baseline_commit=PINNED_BASELINE)
     require(metrics == read(bundle / "source-validation.json"),
             "independent full validation metrics differ")
+    # Review has the retained filtered file, not the upstream file. Recompute its
+    # complete acquired/graph-way inventory and compare to the stage-bound raw
+    # source/filter parity result without claiming a second upstream scan.
+    required = set(read(bundle / "snapshot/way-audit.json"))
+    retained = scan(filtered, required)
+    require(reconcile(retained, retained, required) == manifest["rawWayParity"],
+            "retained filtered raw-way parity differs")
+    verify_resource_binding(bundle / "snapshot", manifest)
     require(digest(filtered) == expected, "filtered source changed")
     require(digest(bundle / "candidate-binding.json") == binding_sha, "binding changed")
     write(out, {"schemaVersion": 1, "status": "source-validated-not-accepted",

@@ -1,5 +1,6 @@
 'use strict';
 const {chromium}=require('playwright'),fs=require('node:fs'),assert=require('node:assert/strict'),crypto=require('node:crypto');
+const {fixtureNetwork}=require('./fixture_network.cjs');
 async function observe(raw,fixture=null){
  const report=JSON.parse(raw),b=await chromium.launch({headless:true});
  const evidence={candidateCommit:report.candidateCommit,bindingSha256:report.bindingSha256,machineReportSha256:crypto.createHash('sha256').update(raw).digest('hex'),status:'review-required-not-accepted',cases:[]};
@@ -16,7 +17,7 @@ async function observe(raw,fixture=null){
    const press=async loc=>mobile?loc.tap():loc.click();
    const openPanel=async()=>{if(await p.locator('#panel').evaluate(el=>el.classList.contains('closed')))await press(p.locator('#toggle'));};
    try{
-    p.on('pageerror',e=>errors.push(e.message));await p.route('**/*overpass*/**',r=>r.abort());
+    p.on('pageerror',e=>errors.push(e.message));await fixtureNetwork(p);await p.route('**/*overpass*/**',r=>r.abort());
     if(fixture)await p.route('**/data/**',r=>{
      const file=new URL(r.request().url()).pathname.split('/').pop(),data=fixture[file];
      return data===undefined?r.abort():r.fulfill({contentType:'application/json',body:JSON.stringify(data)});

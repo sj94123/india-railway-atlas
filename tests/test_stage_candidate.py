@@ -116,7 +116,13 @@ class Candidate(unittest.TestCase):
             replace(snap/"way-audit.json",{"10":{"vertices":2,"runs":[[0,2]]}})
             incidence = incidence_binding(raw_report,filter_evidence,snap,m)
             replace(root/"raw-stop-incidence.json",incidence)
-            replace(root/"source-validation.json",{"externalSourceWays":{},"stations":1})
+            from restriction_parity import resource_binding
+            m["restrictionEvidenceVersion"] = 1
+            # Deliberately synthetic metadata: this test verifies binding integrity only.
+            m["rawWayParity"] = {"version":1,"graphWays":1,"acquiredAndGraphWays":1,"rawWaySetSha256":"e"*64}
+            m.update(resource_binding(snap,m))
+            replace(snap/"manifest.json",m)
+            replace(root/"source-validation.json",{"externalSourceWays":{"includedWays":1},"stations":1})
             replace(root/"coverage.json",{"baselineCommit":base_rev,"baselineSha256":{k:v for k,v in base.items()
                    if k in ("manifest.json","20_75.json")}})
             binding={"schemaVersion":1,"status":"staged-not-accepted","candidateCommit":rev,"baselineCommit":base_rev,
@@ -136,6 +142,13 @@ class Candidate(unittest.TestCase):
             with self.assertRaisesRegex(ValueError,"hash mismatch"):
                 verify()
             replace(snap/"stations.json",stations)
+            # A rebound outer inventory is not evidence of the marked resource bytes.
+            old_overview=(snap/"overview.json").read_bytes()
+            (snap/"overview.json").write_bytes(b"[]")
+            binding["files"]=inventory(root);replace(path,binding)
+            with self.assertRaisesRegex(ValueError,"restriction resource binding mismatch"):
+                verify_bundle(root,digest(path),revision=rev,baseline_revision=base_rev)
+            (snap/"overview.json").write_bytes(old_overview)
             # Rebound manifest cannot invent association evidence.
             bad_manifest = copy.deepcopy(m)
             bad_manifest["stationAssociationClaims"]["relationCount"] = 99
@@ -209,7 +222,7 @@ class StagingIntegration(unittest.TestCase):
                     tags = ({"railway":"station", "name":"Synthetic endpoint "+str(nid), "ref":"FIX"+str(nid)}
                             if nid in (1, 3) else {"public_transport":"stop_position","train":"yes"} if nid == 2 else {})
                     writer.add_node(osmium.osm.mutable.Node(id=nid, version=1, location=(77.0+nid*.001,22.0), tags=tags))
-                for wid, nodes, tags in [(101,[1,2,3],{"railway":"rail","gauge":"1676"}),
+                for wid, nodes, tags in [(101,[1,2,3],{"railway":"rail","gauge":"1676","oneway":"-1","maxspeed:forward":"80","foot":"no"}),
                                          (102,[3,4],{"disused:railway":"rail"}),
                                          (103,[5,6],{"highway":"residential"})]:
                     writer.add_way(osmium.osm.mutable.Way(id=wid,nodes=nodes,tags=tags))
@@ -260,6 +273,24 @@ class StagingIntegration(unittest.TestCase):
             self.assertEqual(incidence["reconciliation"]["coverage"]["stationCount"],2)
             self.assertEqual(incidence["reconciliation"]["coverage"]["counts"]["no-retained-explicit-claim"],1)
             self.assertEqual(validation["externalSourceWays"]["includedWays"],2)
+            self.assertEqual(manifest["restrictionEvidenceVersion"],1)
+            # Independent literal expected values, not the production projection regex.
+            raw_expected={"101":[{"railway":"rail","gauge":"1676","oneway":"-1","maxspeed:forward":"80","foot":"no"},[1,2,3]],
+                          "102":[{"disused:railway":"rail"},[3,4]]}
+            encode=lambda obj: json.dumps(obj,ensure_ascii=False,sort_keys=True,separators=(",",":")).encode("utf-8")
+            hashed={k:hashlib.sha256(encode(v)).hexdigest() for k,v in raw_expected.items()}
+            self.assertEqual(manifest["rawWayParity"],{"version":1,"graphWays":2,"acquiredAndGraphWays":2,"rawWaySetSha256":hashlib.sha256(encode(hashed)).hexdigest()})
+            tiles=[json.loads((bundle/"snapshot"/(k+".json")).read_text()) for k in manifest["cells"]]
+            actual=[w for group in tiles for w in group if w["id"]==101]
+            self.assertTrue(actual)
+            for w in actual:
+                self.assertEqual(w["tags"],raw_expected["101"][0])
+                self.assertEqual([int(p["nodeId"]) for p in w["geometry"]],[1,2,3])
+            self.assertEqual(manifest["stationRoutingIncidence"]["nodes"]["2"][0]["tags"],raw_expected["101"][0])
+            names=sorted(["stations.json","overview.json"]+[k+".json" for k in manifest["cells"]])
+            hashes={n:hashlib.sha256((bundle/"snapshot"/n).read_bytes()).hexdigest() for n in names}
+            self.assertEqual(manifest["restrictionResourceHashes"],hashes)
+            self.assertEqual(manifest["restrictionResourceSetSha256"],hashlib.sha256(encode(hashes)).hexdigest())
             self.assertEqual(coverage["candidateMappedWayCount"],2)
             self.assertEqual(coverage["baselineWayCount"],62856)
             def verify(path=bundle, sha=reviewed, rev=revision, base=PINNED_BASELINE, fixture=True):
@@ -321,9 +352,11 @@ class StagingIntegration(unittest.TestCase):
             stage=browser.split("\n  stage:\n",1)[1]
             self.assertIn("github.event_name == 'workflow_dispatch'",stage)
             self.assertIn("inputs.mode == 'stage'",stage)
-            self.assertIn("github.ref == 'refs/heads/dev-raw-stop-incidence'",stage)
+            self.assertIn("inputs.stage_review_confirmed == true",stage)
+            self.assertIn("inputs.free_storage_confirmed == true",stage)
+            self.assertIn("github.ref == 'refs/heads/dev-p0-integrated'",stage)
             self.assertNotIn("refs/heads/p1-topology-contract",stage)
-            self.assertIn('.head_branch == "dev-raw-stop-incidence"',stage)
+            self.assertIn('.head_branch == "dev-p0-integrated"',stage)
             self.assertIn('test "$CANDIDATE_SHA" = "$GITHUB_SHA"',stage)
             self.assertIn('.head_sha == $sha',stage)
             self.assertIn("contents: read",browser)

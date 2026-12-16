@@ -18,6 +18,7 @@ sys.path.insert(0, str(ROOT / "scripts"))
 from filter_railway import filter_candidate, POLICY_VERSION, EXPRESSIONS, reconcile_stop_areas
 from association_claims import station_claims
 from raw_stop_incidence import scan_raw_ways, checked_incidence, routing_incidence
+from restriction_parity import compare_source_filter, resource_binding, verify_resource_binding
 
 PROVIDER = "https://download.geofabrik.de/asia/"
 SHA = re.compile(r"[0-9a-f]{64}")
@@ -250,6 +251,13 @@ def verify_bundle(bundle, expected_digest, *, revision, baseline_revision, allow
     validation = read(bundle / "source-validation.json")
     require("externalSourceWays" in validation and validation["stations"] == manifest["stations"],
             "missing external validation evidence")
+    require(type(manifest.get("restrictionEvidenceVersion")) is int and manifest["restrictionEvidenceVersion"] == 1,
+            "missing restriction evidence marker")
+    verify_resource_binding(bundle / "snapshot", manifest)
+    parity = manifest.get("rawWayParity", {})
+    require(parity.get("version") == 1 and parity.get("graphWays") == validation["externalSourceWays"]["includedWays"]
+            and type(parity.get("acquiredAndGraphWays")) is int and parity["acquiredAndGraphWays"] >= parity["graphWays"]
+            and SHA.fullmatch(parity.get("rawWaySetSha256", "")), "missing upstream/filter restriction parity evidence")
     return binding
 
 
@@ -297,6 +305,16 @@ def stage(source, checksum, name, output, revision, *, fixture=False):
                                  filtered_input=filtered, baseline=ROOT / "data", baseline_commit=PINNED_BASELINE)
     write(snapshot / "overview.json", overview)
     require(read(snapshot / "overview.json") == overview, "overview serialization mismatch")
+    parity_start = time.monotonic()
+    manifest["rawWayParity"] = compare_source_filter(source, filtered, read(snapshot / "way-audit.json").keys())
+    require(manifest["rawWayParity"]["graphWays"] == metrics["externalSourceWays"]["includedWays"], "raw graph way count mismatch")
+    print("Raw way parity elapsed seconds:", round(time.monotonic()-parity_start,3), "process peak RSS KiB:", resource.getrusage(resource.RUSAGE_SELF).ru_maxrss, flush=True)
+    require(md5(source) == expected_md5 and digest(source) == source_sha, "upstream bytes changed during restriction parity")
+    require(evidence["filtered"]["sha256"] == digest(filtered), "filtered bytes changed during restriction parity")
+    manifest.update(resource_binding(snapshot, manifest))
+    manifest_path.unlink()
+    write(manifest_path, manifest)
+    verify_resource_binding(snapshot, manifest)
     write(bundle / "source-validation.json", metrics)
     incidence_path = bundle / "raw-stop-incidence.json"
     write(incidence_path, incidence_binding(raw_incidence, evidence, snapshot, manifest))

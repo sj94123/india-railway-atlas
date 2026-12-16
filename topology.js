@@ -50,6 +50,24 @@ function lifecycle(t){
  return claims.size?[...claims][0]:'operational';
 }
 const eligible=t=>!networkScope(t).blocked&&lifecycle(t)==='operational'&&(!t.service||t.service==='crossover');
+// Map topology only: absence is unknown, not operational permission.
+const restrictionKey=k=>/^(?:access|oneway|direction|train|rail|railway:(?:access|direction|preferred_direction|bidirectional|oneway)|vehicle|motor_vehicle|foot|bicycle|horse|motorcar|motorcycle|bus|psv|hgv|goods|taxi|tram|light_rail|subway|freight|passenger)(?::|$)/.test(k)||/(?:^|:)(?:conditional|forward|backward)$/.test(k);
+const restrictionTags=t=>Object.fromEntries(Object.entries(t||{}).filter(([k])=>restrictionKey(k)));
+const restrictions=t=>{
+ const r=restrictionTags(t),has=k=>Object.hasOwn(r,k),blocked=()=>({forward:false,reverse:false,unknownAccess:true,unknownDirection:true});
+ // Only understood generic tags and railway preference/regular bidirectionality.
+ // Unsupported mode-specific/directional/conditional restrictions abstain, even if apparently permissive.
+ const supported=new Set(['access','oneway','railway:preferred_direction','railway:bidirectional']);
+ // The raw evidence projection is deliberately broader than train traversal restrictions.
+ const applicable=k=>/^(?:access|oneway|direction|train|rail|railway:(?:access|direction|preferred_direction|bidirectional|oneway)|vehicle|freight|passenger)(?::|$)/.test(k);
+ if(Object.keys(r).some(k=>applicable(k)&&!supported.has(k)))return blocked();
+ if(has('access')&&!['yes','permissive'].includes(r.access))return blocked();
+ if(has('oneway')&&!['yes','no','-1'].includes(r.oneway))return blocked();
+ if(has('railway:preferred_direction')&&!['forward','backward','both'].includes(r['railway:preferred_direction']))return blocked();
+ if(has('railway:bidirectional')&&(r['railway:bidirectional']!=='regular'||['yes','-1'].includes(r.oneway)))return blocked();
+ return {forward:r.oneway!=='-1',reverse:r.oneway!=='yes',unknownAccess:!has('access'),unknownDirection:!has('oneway')&&!has('railway:bidirectional')};
+};
+const traversable=t=>{const r=restrictions(t);return r.forward||r.reverse;};
 const gauges=v=>typeof v==='string'&&/^[1-9]\d*(?:\s*;\s*[1-9]\d*)*$/.test(v.trim())?[...new Set(v.trim().split(/\s*;\s*/))]:[];
 const metres=(a,b)=>{const rad=Math.PI/180,d=(b.lat-a.lat)*rad,l=(b.lon-a.lon)*rad,h=Math.sin(d/2)**2+Math.cos(a.lat*rad)*Math.cos(b.lat*rad)*Math.sin(l/2)**2;return 12742000*Math.asin(Math.sqrt(Math.min(1,h)));};
 const tagsKey=t=>JSON.stringify(Object.entries(t||{}).sort(([a],[b])=>a.localeCompare(b)));
@@ -64,7 +82,7 @@ function unique(rows){
  return [...seen.values()].map(x=>x.w);
 }
 function build(rows){
- const nodes=new Map(),adj=new Map(),segments=[],grade=new Map(),badWays=new Set(),badNodes=new Set(),badEdges=[],gradeTransitions=new Set();
+ const nodes=new Map(),adj=new Map(),reverseAdj=new Map(),segments=[],grade=new Map(),badWays=new Set(),badNodes=new Set(),badEdges=[],gradeTransitions=new Set();
  const operational=[];
  const link=(u,e)=>{if(!adj.has(u))adj.set(u,[]);adj.get(u).push(e);};
  for(const w of unique(rows)){
@@ -111,11 +129,15 @@ function build(rows){
    const p=g[i-1],q=g[i],u=p.nodeId,v=q.nodeId;if(u===v)continue;
    const id=key(w)+':'+(i-1);
    if(badWays.has(key(w))||badNodes.has(u)||badNodes.has(v)){badEdges.push(id);continue;}
-   const e={id,w,p,q,u,v,d:metres(p,q),gs:gauges(t.gauge)};
-   segments.push(e);link(u,{...e,to:v});link(v,{...e,to:u});
+   const policy=restrictions(t);if(!policy.forward&&!policy.reverse)continue;
+   const e={id,w,p,q,u,v,d:metres(p,q),gs:gauges(t.gauge),policy};
+   const reverseLink=(n,x)=>{if(!reverseAdj.has(n))reverseAdj.set(n,[]);reverseAdj.get(n).push(x);};
+   segments.push(e);
+   if(policy.forward){link(u,{...e,to:v});reverseLink(v,{...e,to:u});}
+   if(policy.reverse){link(v,{...e,to:u});reverseLink(u,{...e,to:v});}
   }
  }
- return {nodes,adj,segments,gradeTransitions,gradeConflicts:{nodes:[...badNodes].sort(),ways:[...badWays].sort(),edges:badEdges.sort()}};
+ return {nodes,adj,reverseAdj,segments,gradeTransitions,gradeConflicts:{nodes:[...badNodes].sort(),ways:[...badWays].sort(),edges:badEdges.sort()}};
 }
 function projection(s,e){
  const c=Math.cos(s.lat*Math.PI/180),x=(e.q.lon-e.p.lon)*c,y=e.q.lat-e.p.lat;
@@ -130,7 +152,7 @@ function localGroup(graph,s,close,sg){
  if(same.length!==1||sg.length&&!sg.includes(same[0]))return null;
  const grade=e=>JSON.stringify([!!positive(e.w.tags.bridge),!!positive(e.w.tags.tunnel),String(e.w.tags.layer||'0')]);
  const scope=networkScope(all[0].w.tags).scope,g=grade(all[0]);
- const allowed=e=>e.gs.length===1&&e.gs[0]===same[0]&&grade(e)===g&&networkScope(e.w.tags).scope===scope&&metres(s,e.p)<=500&&metres(s,e.q)<=500;
+ const allowed=e=>e.policy.forward&&e.policy.reverse&&e.gs.length===1&&e.gs[0]===same[0]&&grade(e)===g&&networkScope(e.w.tags).scope===scope&&metres(s,e.p)<=500&&metres(s,e.q)<=500;
  if(!all.every(allowed))return null;
  const ways=new Set(all.map(e=>e.w.id)),target=new Set(all.map(e=>e.id));
  const seen=new Map([[all[0].id,{e:all[0],d:all[0].d}]]),pending=[all[0].id],proof=new Set();
@@ -154,13 +176,14 @@ function localGroup(graph,s,close,sg){
 }
 function attachment(graph,s){
  if(networkScope(s.tags).blocked)return {status:'attachment-network-blocked'};
+ if(!traversable(s.tags))return {status:'attachment-unresolved'};
  if(!Number.isFinite(s.lat)||!Number.isFinite(s.lon))return {status:'attachment-missing'};
- const id=String(s.id),direct=(s.osm_type==='node'||(!s.osm_type&&/^\d+$/.test(id)))&&graph.adj.has(id);
+ const id=String(s.id),direct=(s.osm_type==='node'||(!s.osm_type&&/^\d+$/.test(id)))&&(graph.adj.has(id)||graph.reverseAdj.has(id));
  const sg=gauges(s.tags?.gauge);
  const compatible=e=>!sg.length||!e.gs.length||sg.some(g=>e.gs.includes(g));
  if(direct){
   const p=graph.nodes.get(id);
-  if(metres(s,p)>20||!graph.adj.get(id).some(compatible))return {status:'attachment-conflict'};
+  if(metres(s,p)>20||![...(graph.adj.get(id)||[]),...(graph.reverseAdj.get(id)||[])].some(compatible))return {status:'attachment-conflict'};
   return {status:'ok',node:id,p,d:metres(s,p),sg,mode:'shared station node'};
  }
  const near=graph.segments.filter(compatible).map(e=>projection(s,e)).filter(c=>c.d<=500).sort((a,b)=>a.d-b.d);
@@ -180,9 +203,9 @@ function attachment(graph,s){
  // Historical manifests retain their explicitly provisional attachment behavior.
  const graphTagKeys='railway service gauge network operator station construction proposed disused abandoned construction:railway proposed:railway disused:railway abandoned:railway bridge tunnel layer'.split(' ');
  const explicitScope=t=>['ir','suburban'].includes(networkScope(t).scope)&&!networkScope(t).blocked;
- const directional=t=>Object.entries(t||{}).some(([k,v])=>/^(oneway(?::|$)|railway:(preferred_direction|direction)|direction$)/.test(k)&&v!==''&&v!=='no'&&v!=='both');
+ const directional=t=>{const r=restrictions(t);return !r.forward||!r.reverse||['forward','backward'].includes(t?.['railway:preferred_direction']);};
  function manifestAttachment(graph,s,m){
-  if(!m||(!m.stationAssociationClaims&&!m.stationRoutingIncidence))return attachment(graph,s);
+  if(!m||(!m.stationAssociationClaims&&!m.stationRoutingIncidence))return {status:'attachment-unresolved'};
   const unresolved=()=>({status:'attachment-unresolved'});
   if(networkScope(s.tags).blocked)return {status:'attachment-network-blocked'};
   const claims=m.stationAssociationClaims,inc=m.stationRoutingIncidence;
@@ -230,7 +253,7 @@ function attachment(graph,s){
     const matches=edges.filter(e=>e.w.id===r.wayId&&
       (delta<0?e.q.nodeId===id&&e.q.vertexIndex===r.nodeIndex&&e.p.nodeId===String(neighbor):
        e.p.nodeId===id&&e.p.vertexIndex===r.nodeIndex&&e.q.nodeId===String(neighbor))&&
-       graphTagKeys.every(k=>e.w.tags[k]===t[k]));
+       graphTagKeys.every(k=>e.w.tags[k]===t[k])&&tagsKey(restrictionTags(e.w.tags))===tagsKey(restrictionTags(t)));
     if(matches.length!==1||expected.has(matches[0].id))return unresolved();
     expected.add(matches[0].id);
    }
@@ -241,13 +264,14 @@ function attachment(graph,s){
 
 // Explicit selection is a provisional endpoint, not evidence of station ownership.
 function snapshotIdentity(m){
- const sha=m?.inputEvidence?.filteredInputSha256;
- if(m?.topologySchemaVersion!==2||!m.generated||(!m.fixture&&!/^[a-f0-9]{64}$/.test(sha||'')))return null;
- return JSON.stringify([2,m.generated,sha||'fixture',!!m.fixture]);
+ const sha=m?.inputEvidence?.filteredInputSha256,set=m?.restrictionResourceSetSha256;
+ if(m?.topologySchemaVersion!==2||m.restrictionEvidenceVersion!==1||!m.generated||(!m.fixture&&(!/^[a-f0-9]{64}$/.test(sha||'')||!/^[a-f0-9]{64}$/.test(set||''))))return null;
+ if(set!==undefined&&!/^[a-f0-9]{64}$/.test(set))return null;
+ return JSON.stringify([2,m.generated,sha||'fixture',!!m.fixture,m.restrictionEvidenceVersion,set||'in-memory-fixture']);
 }
 const stationBinding=s=>JSON.stringify([String(s.id),s.osm_type||'',s.lat,s.lon,tagsKey(s.tags)]);
 function anchorCandidates(graph,s,snapshot){
- if(!snapshot||networkScope(s.tags).blocked)return [];
+ if(!snapshot||networkScope(s.tags).blocked||!traversable(s.tags))return [];
  const sg=gauges(s.tags?.gauge),st=s.tags||{};
  const near=graph.segments.filter(e=>!e.w.tags.service&&e.gs.length===1&&(!sg.length||sg.includes(e.gs[0]))&&['bridge','tunnel','layer'].every(k=>!st[k]||String(st[k])===String(e.w.tags[k]||'')))
   .map(e=>projection(s,e)).filter(c=>c.d<=500).sort((a,b)=>a.d-b.d||a.e.id.localeCompare(b.e.id));
@@ -258,6 +282,7 @@ function anchorCandidates(graph,s,snapshot){
  });
 }
 function selectedAttachment(graph,s,choice,snapshot,manifest){
+ if(!snapshotIdentity(manifest)||snapshot!==snapshotIdentity(manifest))return {status:'selected-anchor-invalid'};
  const ordinary=manifestAttachment(graph,s,manifest);
  if(ordinary.status==='attachment-conflict'||ordinary.status==='attachment-network-blocked'||ordinary.mode==='shared station node'||ordinary.mode==='OSM explicit stop-area node (not official)')return {status:'selected-anchor-invalid'};
  if(!choice||!snapshot||choice.snapshot!==snapshot||choice.station!==stationBinding(s))return {status:'selected-anchor-invalid'};
@@ -267,8 +292,9 @@ function selectedAttachment(graph,s,choice,snapshot,manifest){
  return {...c,node:null,status:'ok',sg:[choice.gauge],mode:'provisional user-selected track',selectedEdgeId:e.id};
 }
 async function loadAnchorChoices(manifest,a,b,fetchTile,{limit=48,active=()=>true}={}){
+ if(!active())return {status:'cancelled'};
  const snapshot=snapshotIdentity(manifest);
- if(!snapshot)return {status:'selected-anchor-invalid'};
+ if(!snapshot)return {status:'restriction-evidence-unverified'};
  const {ordered,required}=tilePlan(manifest.cells,a,b),available=new Set(ordered),rows=[],loaded=new Set();
  if(required>limit)return {status:'incomplete'};
  for(let i=0;i<required;i+=8)if(!await addTiles(ordered.slice(i,Math.min(i+8,required)),rows,loaded,fetchTile,active))return {status:'cancelled'};
@@ -289,9 +315,12 @@ function route(rows,a,b,options={}){
  return {...routeGraph(graph,a,b,options),gradeConflicts:graph.gradeConflicts};
 }
 function routeGraph(graph,a,b,{selections=[],snapshot=null,manifest=null}={}){
+ const identity=snapshotIdentity(manifest);
+ if(!identity)return {status:'restriction-evidence-unverified'};
+ if(selections.some(Boolean)&&snapshot!==identity)return {status:'selected-anchor-invalid'};
  const ac=selections[0]?selectedAttachment(graph,a,selections[0],snapshot,manifest):manifestAttachment(graph,a,manifest),bc=selections[1]?selectedAttachment(graph,b,selections[1],snapshot,manifest):manifestAttachment(graph,b,manifest);
  if(ac.status!=='ok'||bc.status!=='ok')return {status:ac.status!=='ok'?ac.status:bc.status};
- const {nodes,adj}=graph;
+ const nodes=new Map(graph.nodes),adj=new Map([...graph.adj].map(([n,es])=>[n,es.slice()]));
  const start='@start',end='@end';
  const link=(u,to,d,e)=>{if(!adj.has(u))adj.set(u,[]);adj.get(u).push({to,d,gs:e?.gs||[],w:e?.w,connector:!e});};
  const choices=c=>c.anchors||[c],anchors=new Map();
@@ -299,13 +328,18 @@ function routeGraph(graph,a,b,{selections=[],snapshot=null,manifest=null}={}){
   const v=k+':'+i;nodes.set(v,x.p);anchors.set(v,x);
   if(from)link(k,v,0);else link(v,k,0);
   if(x.node){if(from)link(v,x.node,0);else link(x.node,v,0);}
-  else if(from){link(v,x.e.u,x.t*x.e.d,x.e);link(v,x.e.v,(1-x.t)*x.e.d,x.e);}
-  else{link(x.e.u,v,x.t*x.e.d,x.e);link(x.e.v,v,(1-x.t)*x.e.d,x.e);}
+  else if(from){
+   if(x.e.policy.reverse||x.t===0)link(v,x.e.u,x.t*x.e.d,x.e);
+   if(x.e.policy.forward||x.t===1)link(v,x.e.v,(1-x.t)*x.e.d,x.e);
+  }else{
+   if(x.e.policy.forward||x.t===0)link(x.e.u,v,x.t*x.e.d,x.e);
+   if(x.e.policy.reverse||x.t===1)link(x.e.v,v,(1-x.t)*x.e.d,x.e);
+  }
   return [v,x];
  });
  const starts=attach(ac,start,true),ends=attach(bc,end,false);
  for(const [u,x] of starts)for(const [v,y] of ends)
-  if(!x.node&&!y.node&&x.e.id===y.e.id)link(u,v,Math.abs(x.t-y.t)*x.e.d,x.e);
+  if(!x.node&&!y.node&&x.e.id===y.e.id&&((y.t>=x.t&&x.e.policy.forward)||(y.t<=x.t&&x.e.policy.reverse)))link(u,v,Math.abs(x.t-y.t)*x.e.d,x.e);
  const heap=[],best=new Map(),prev=new Map(),states=new Map(),stateKey=(n,g)=>JSON.stringify([n,g]);
  function push(x){let i=heap.length;heap.push(x);while(i){const j=(i-1)>>1;if(heap[j].d<=x.d)break;heap[i]=heap[j];i=j;}heap[i]=x;}
  function pop(){const top=heap[0],x=heap.pop();if(heap.length){let i=0;while(i*2+1<heap.length){let j=i*2+1;if(j+1<heap.length&&heap[j+1].d<heap[j].d)j++;if(heap[j].d>=x.d)break;heap[i]=heap[j];i=j;}heap[i]=x;}return top;}
@@ -328,7 +362,7 @@ function routeGraph(graph,a,b,{selections=[],snapshot=null,manifest=null}={}){
  }
  while(k){const s=states.get(k),p=nodes.get(s.n);if(p)points.push([p.lat,p.lon]);if(anchors.has(s.n))selected.push(anchors.get(s.n));usedNodes.add(s.n);const step=prev.get(k);if(!step)break;if(!step.e.connector){ways.push(step.e.w);if(!step.e.gs.length)unknown=true;}k=step.prior;}
  points.reverse();ways.reverse();selected.reverse();
- return {status:'ok',points:points.filter((p,i)=>!i||p[0]!==points[i-1][0]||p[1]!==points[i-1][1]),km:final.d/1000,ways,gradeTransitions:usedTransitions(graph,usedNodes),incidenceNodes:incidenceNodes(graph,usedNodes),gauge:final.g,unknownGauge:unknown,unknownNetwork:ways.some(w=>networkScope(w.tags).scope==='unknown')||[a,b].some(s=>networkScope(s.tags).scope==='unknown'),attachments:selected.map(c=>({mode:c.mode,metres:c.d,selectedEdgeId:c.selectedEdgeId}))};
+ return {status:'ok',points:points.filter((p,i)=>!i||p[0]!==points[i-1][0]||p[1]!==points[i-1][1]),km:final.d/1000,ways,unknownAccess:ways.some(w=>restrictions(w.tags).unknownAccess),unknownDirection:ways.some(w=>restrictions(w.tags).unknownDirection),gradeTransitions:usedTransitions(graph,usedNodes),incidenceNodes:incidenceNodes(graph,usedNodes),gauge:final.g,unknownGauge:unknown,unknownNetwork:ways.some(w=>networkScope(w.tags).scope==='unknown')||[a,b].some(s=>networkScope(s.tags).scope==='unknown'),attachments:selected.map(c=>({mode:c.mode,metres:c.d,selectedEdgeId:c.selectedEdgeId}))};
 }
 // Full-run bbox indexing includes floor(lat),floor(lon) for every incident
 // run. Also load any indexed lower-side neighbors at integer boundaries.
@@ -401,6 +435,10 @@ function tilePlan(cells,a,b){
  return {ordered:scored.map(t=>t.k),required:scored.filter(t=>t.required).length};
 }
 async function loadRoute(manifest,a,b,fetchTile,{limit=48,active=()=>true,selections=[]}={}){
+ if(!active())return {status:'cancelled'};
+ const identity=snapshotIdentity(manifest);
+ if(!identity)return {status:'restriction-evidence-unverified'};
+ if(selections.some(c=>c&&c.snapshot!==identity))return {status:'selected-anchor-invalid'};
  const {ordered,required}=tilePlan(manifest.cells,a,b);
  const rows=[],loaded=new Set(),available=new Set(ordered);
  const meta=()=>({loaded:loaded.size,total:ordered.length,bounded:loaded.size<ordered.length,endpointTiles:required});
@@ -445,6 +483,7 @@ function section(rows,stations,clicked,point,manifest=null){
  return {...sectionGraph(graph,stations,clicked,point,manifest),gradeConflicts:graph.gradeConflicts};
 }
 function sectionGraph(graph,stations,clicked,point,manifest){
+ if(!snapshotIdentity(manifest))return {status:'restriction-evidence-unverified'};
  const taps=graph.segments.filter(e=>key(e.w)===key(clicked)).map(e=>projection(point,e)).sort((a,b)=>a.d-b.d);
  if(!taps.length||taps[0].d>100)return {status:'clicked-edge-unavailable'};
  const tap=taps[0],edge=tap.e,budget=35000;
@@ -478,7 +517,7 @@ function sectionGraph(graph,stations,clicked,point,manifest){
  }
  for(const e of graph.segments)for(const g of e.gs)known.add(g);
  const permits=(gs,g)=>!gs.length||(g!==null&&gs.includes(g));
- function side(start,other,g,remaining){
+ function side(start,other,g,remaining,inbound){
   const heap=[],dist=new Map(),prev=new Map();let nearest=null,tied=false;
   const push=x=>{let i=heap.length;heap.push(x);while(i){const j=(i-1)>>1;if(heap[j].d<=x.d)break;heap[i]=heap[j];i=j;}heap[i]=x;};
   const pop=()=>{const top=heap[0],x=heap.pop();if(heap.length){let i=0;while(i*2+1<heap.length){let j=i*2+1;if(j+1<heap.length&&heap[j+1].d<heap[j].d)j++;if(heap[j].d>=x.d)break;heap[i]=heap[j];i=j;}heap[i]=x;}return top;};
@@ -488,11 +527,16 @@ function sectionGraph(graph,stations,clicked,point,manifest){
    if(d>remaining||nearest&&d>nearest.d+1)break;
    for(const t of terms.get(n)||[]){
     if(!permits(t.sg,g)||t.e&&(!permits(t.e.gs,g)||t.e.u===other||t.e.v===other))continue;
+    if(t.e&&!t.ambiguous&&t.d>0){
+     // Inbound path runs terminal -> n, outbound runs n -> terminal.
+     const along=inbound?n===t.e.v:n===t.e.u;
+     if(along?!t.e.policy.forward:!t.e.policy.reverse)continue;
+    }
     const total=d+t.d;if(total>remaining)continue;
     if(!nearest||total<nearest.d-1){nearest={...t,n,d:total};tied=false;}
     else if(Math.abs(total-nearest.d)<=1&&(String(t.s.id)!==String(nearest.s.id)||t.ambiguous||nearest.ambiguous))tied=true;
    }
-   for(const e of graph.adj.get(n)||[]){
+   for(const e of (inbound?graph.reverseAdj:graph.adj).get(n)||[]){
     if(e.id===edge.id||e.to===other||!permits(e.gs,g))continue;
     const nd=d+e.d;if(nd>remaining||nd>=(dist.get(e.to)??Infinity))continue;
     dist.set(e.to,nd);prev.set(e.to,{n,e});push({n:e.to,d:nd});
@@ -507,21 +551,29 @@ function sectionGraph(graph,stations,clicked,point,manifest){
   if(nearest.e){es.push(nearest.e);points.push(nearest.c.p);}
   return {status:'ok',s:nearest.s,ns,es,points,d:nearest.d,proofNodes:nearest.c.proofNodes||[],mode:nearest.c.mode||'provisional projected station'};
  }
- const choices=edge.gs.length?edge.gs:known.size?[...known]:[null],results=[];let failure='dead-end';
+ const choices=edge.gs.length?edge.gs:known.size?[...known]:[null];
+ function attempt(forward){
+ const results=[];let failure='dead-end';
  for(const g of choices){
-  const left=side(edge.u,edge.v,g,budget-tap.t*edge.d),right=side(edge.v,edge.u,g,budget-(1-tap.t)*edge.d);
+  const left=side(edge.u,edge.v,g,budget-tap.t*edge.d,forward),right=side(edge.v,edge.u,g,budget-(1-tap.t)*edge.d,!forward);
   if(left.status!=='ok'||right.status!=='ok'){if(left.status==='attachment-ambiguous'||right.status==='attachment-ambiguous')failure='attachment-ambiguous';continue;}
   const ns=new Set(left.ns),es=new Set(left.es.map(e=>e.id));
   if(String(left.s.id)===String(right.s.id)||right.ns.some(n=>ns.has(n))||right.es.some(e=>es.has(e.id))){failure='overlapping-approaches';continue;}
   const used=[...left.es,edge,...right.es],points=[...left.points.slice().reverse(),...right.points].map(p=>[p.lat,p.lon]);
-  results.push({status:'ok',a:left.s,b:right.s,points,km:(left.d+edge.d+right.d)/1000,edgeId:edge.id,gradeTransitions:usedTransitions(graph,used.flatMap(e=>[e.u,e.v])),incidenceNodes:incidenceNodes(graph,[...used.flatMap(e=>[e.u,e.v]),...left.proofNodes,...right.proofNodes]),gauge:g,unknownGauge:used.some(e=>!e.gs.length),unknownNetwork:used.some(e=>networkScope(e.w.tags).scope==='unknown')||[left.s,right.s].some(s=>networkScope(s.tags).scope==='unknown'),attachments:[left.mode,right.mode],signature:JSON.stringify([String(left.s.id),String(right.s.id),points,used.map(e=>e.id)])});
+  results.push({status:'ok',a:forward?left.s:right.s,b:forward?right.s:left.s,points:forward?points:points.slice().reverse(),unknownAccess:used.some(e=>e.policy.unknownAccess),unknownDirection:used.some(e=>e.policy.unknownDirection),km:(left.d+edge.d+right.d)/1000,edgeId:edge.id,gradeTransitions:usedTransitions(graph,used.flatMap(e=>[e.u,e.v])),incidenceNodes:incidenceNodes(graph,[...used.flatMap(e=>[e.u,e.v]),...left.proofNodes,...right.proofNodes]),gauge:g,unknownGauge:used.some(e=>!e.gs.length),unknownNetwork:used.some(e=>networkScope(e.w.tags).scope==='unknown')||[left.s,right.s].some(s=>networkScope(s.tags).scope==='unknown'),attachments:forward?[left.mode,right.mode]:[right.mode,left.mode],signature:JSON.stringify([String(left.s.id),String(right.s.id),points,used.map(e=>e.id)])});
  }
  if(!results.length)return {status:failure};
  results.sort((a,b)=>a.km-b.km);
  if(results.some(r=>Math.abs(r.km-results[0].km)<=.001&&r.signature!==results[0].signature))return {status:'section-ambiguous'};
  const {signature,...result}=results[0];return result;
+ }
+ const primary=attempt(edge.policy.forward);
+ if(edge.policy.forward&&edge.policy.reverse&&primary.status==='dead-end')return attempt(false);
+ return primary;
 }
 async function loadSection(manifest,stations,clicked,point,fetchTile,{active=()=>true,limit=48}={}){
+ if(!active())return {status:'cancelled'};
+ if(!snapshotIdentity(manifest))return {status:'restriction-evidence-unverified'};
  // Full-run indexing supplies every edge in the 35 km envelope, plus 500 m
  // station attachment and 100 m click tolerance. Load all cells before search.
  const dy=.325,dx=dy/Math.max(.000001,Math.cos(Math.min(89.9999,Math.abs(point.lat)+dy)*Math.PI/180));

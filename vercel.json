@@ -1,1 +1,8 @@
-{"git":{"deploymentEnabled":{"dev-p0-fixture-only":false}}}
+{
+  "git": {
+    "deploymentEnabled": {
+      "dev-p0-fixture-only": false,
+      "dev-p0-integrated": false
+    }
+  }
+}

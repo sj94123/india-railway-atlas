@@ -55,16 +55,78 @@ function showingOverview(){return map.getZoom()<8||overview.getLayers().length>0
 function refreshMapStyle(){if(showingOverview()&&manifest){$('load').click();return;}render();}
 updateTrackLegend(false);let timer;function schedule(){clearTimeout(timer);if(map.getZoom()>=10)timer=setTimeout(()=>{if(!busy)$('load').click();else schedule()},1700);else $('mapstatus').textContent='Zoom closer for selectable tracks'}map.on('moveend',()=>{clearTimeout(timer);timer=setTimeout(()=>$('load').click(),350)});$('atlasload').onclick=()=>$('load').click();$('atlasclear').onclick=()=>{selected=null;highlight.clearLayers();map.closePopup();$('mapstatus').textContent='Selection cleared'};let measuring=false,pts=[];$('measure').onclick=()=>{measuring=!measuring;$('measure').textContent=measuring?'Finish measuring':'Start measuring';map.getContainer().style.cursor=measuring?'crosshair':'';if(measuring&&innerWidth<=700)$('panel').classList.add('closed')};map.on('click',e=>{if(!measuring)return;pts.push(e.latlng);measure.clearLayers();pts.forEach(p=>L.circleMarker(p,{radius:4,color:'#192b50'}).addTo(measure));L.polyline(pts,{color:'#192b50',dashArray:'5 5'}).addTo(measure);let d=0;for(let i=1;i<pts.length;i++)d+=pts[i-1].distanceTo(pts[i]);$('distance').textContent=(d/1000).toFixed(2)+' km · '+pts.length+' points · approximate path length';status($('distance').textContent)});$('reset').onclick=()=>{pts=[];measure.clearLayers();$('distance').textContent='Distance reset.'};$('home').onclick=()=>map.setView([22.5,80],5);document.querySelectorAll('[data-place]').forEach(b=>b.onclick=()=>{const [x,y,z]=b.dataset.place.split(',').map(Number);map.setView([x,y],z);if(innerWidth<=700)$('panel').classList.add('closed')});$('toggle').onclick=()=>{const closed=$('panel').classList.toggle('closed');if(!closed&&returnToTrackChoice){const focus=returnToTrackChoice;returnToTrackChoice=null;focus();}};if(innerWidth<=700)$('panel').classList.add('closed');
 
-const staticCache=new Map();let manifest=null,staticStations=null,loadGeneration=0;
-async function staticJSON(path){if(!staticCache.has(path)){staticCache.set(path,fetch('data/'+path).then(r=>{if(!r.ok)throw Error('Static data HTTP '+r.status);return r.json()}).catch(e=>{staticCache.delete(path);throw e}));}return staticCache.get(path)}
+function createSnapshotTransport({fetcher=fetch,current=()=>null,cryptoImpl=crypto}={}){
+ const cache=new Map(),validated=new WeakMap(),hex=/^[a-f0-9]{64}$/;
+ const sha256=async bytes=>Array.from(new Uint8Array(await cryptoImpl.subtle.digest('SHA-256',bytes)),x=>x.toString(16).padStart(2,'0')).join('');
+ async function validateBinding(m){
+  if(!m||m.restrictionEvidenceVersion!==1)return null;
+  const id=resourceIdentity(m),map=m.restrictionResourceHashes;
+  if(!id||!Array.isArray(m.cells)||!map||typeof map!=='object'||Array.isArray(map))throw Error('Snapshot resource evidence missing');
+  if(m.cells.some(k=>typeof k!=='string'||!/^[-]?\d+_[-]?\d+$/.test(k)))throw Error('Snapshot resource names invalid');
+  const names=['stations.json','overview.json',...m.cells.map(k=>k+'.json')].sort();
+  if(new Set(names).size!==names.length||Object.keys(map).sort().join('\n')!==names.join('\n')||names.some(k=>typeof map[k]!=='string'||!hex.test(map[k])))throw Error('Snapshot resource evidence missing or inconsistent');
+  const canonical=JSON.stringify(Object.fromEntries(names.map(k=>[k,map[k]])));
+  const prior=validated.get(m);
+  if(!prior||prior.id!==id||prior.canonical!==canonical){
+   const actual=await sha256(new TextEncoder().encode(canonical));
+   if(actual!==id)throw Error('Snapshot resource set hash mismatch');
+   validated.set(m,{id,canonical});
+  }
+  return id;
+ }
+ function resourceIdentity(m){return m?.restrictionEvidenceVersion===1&&typeof m.restrictionResourceSetSha256==='string'&&hex.test(m.restrictionResourceSetSha256)?m.restrictionResourceSetSha256:null;}
+ function stale(m){if(m&&current()!==m)throw Error('Snapshot changed; reload the map and choose stations again.');}
+ async function read(path,m=current()){
+  if(!/^(?:manifest|stations|overview|-?\d+_-?\d+)\.json$/.test(path))throw Error('Invalid snapshot resource');
+  if(path==='manifest.json'){
+   const r=await fetcher('data/manifest.json',{cache:'no-store'});if(!r.ok)throw Error('Manifest HTTP '+r.status);return r.json();
+  }
+  stale(m);
+  const marked=m?.restrictionEvidenceVersion===1,id=await validateBinding(m),hash=m?.restrictionResourceHashes?.[path];
+  stale(m);
+  if(marked&&(!id||typeof hash!=='string'||!hex.test(hash)))throw Error('Snapshot resource evidence missing');
+  const key=marked?`${id}:${hash}:${path}`:`legacy:${m?.generated||'unknown'}:${path}`;
+  if(!cache.has(key)){
+   const promise=(async()=>{
+    const r=await fetcher('data/'+path+(marked?'?snapshot='+id+'&sha256='+hash:''),marked?{cache:'no-store'}:{});
+    if(!r.ok)throw Error('Static data HTTP '+r.status);
+    if(!marked)return r.json();
+    const bytes=await r.arrayBuffer();
+    const actual=await sha256(bytes);
+    if(actual!==hash)throw Error('Snapshot resource hash mismatch: '+path);
+    return JSON.parse(new TextDecoder('utf-8',{fatal:true}).decode(bytes));
+   })();cache.set(key,promise);
+   promise.catch(()=>{if(cache.get(key)===promise)cache.delete(key);});
+  }
+  const result=await cache.get(key);stale(m);return result;
+ }
+ return {read,clear:()=>cache.clear(),resourceIdentity,validateBinding};
+}
+let manifest=null,staticStations=null,loadGeneration=0,stationSnapshot=null,displaySnapshot=null,manifestRequest=0;
+const snapshotTransport=createSnapshotTransport({current:()=>manifest});
+async function staticJSON(path,snapshot=manifest){return snapshotTransport.read(path,snapshot)}
 
-$('load').onclick=async()=>{const gen=++loadGeneration;if(!manifest)return;const b=map.getBounds(),keys=[];for(let y=Math.floor(b.getSouth());y<=Math.floor(b.getNorth());y++)for(let x=Math.floor(b.getWest());x<=Math.floor(b.getEast());x++){const k=y+'_'+x;if(manifest.cells.includes(k))keys.push(k)}if(map.getZoom()<8){await drawOverview(gen);return;}try{const groups=await Promise.all(keys.map(k=>staticJSON(k+'.json')));if(gen!==loadGeneration)return;const rows=groups.flat();const unique=new Map((manifest.topologySchemaVersion===2?AtlasTopology.unique(rows):rows).map(e=>[manifest.topologySchemaVersion===2?AtlasTopology.key(e):e.id,e]));data=[...unique.values(),...(staticStations||[]).filter(s=>b.contains([s.lat,s.lon])).map(s=>({...s,type:s.osm_type||'node'}))];overview.clearLayers();render();$('mapstatus').textContent=data.length+' features · hosted OSM data';}catch(e){if(gen===loadGeneration){$('mapstatus').textContent='Static data unavailable; retry Load tracks';}}};
+$('load').onclick=async()=>{const gen=++loadGeneration,snapshot=manifest;if(!snapshot)return;const b=map.getBounds(),keys=[];for(let y=Math.floor(b.getSouth());y<=Math.floor(b.getNorth());y++)for(let x=Math.floor(b.getWest());x<=Math.floor(b.getEast());x++){const k=y+'_'+x;if(manifest.cells.includes(k))keys.push(k)}if(map.getZoom()<8){await drawOverview(gen);return;}try{const groups=await Promise.all(keys.map(k=>staticJSON(k+'.json',snapshot)));if(gen!==loadGeneration||manifest!==snapshot)return;displaySnapshot=snapshot;const rows=groups.flat();const unique=new Map((manifest.topologySchemaVersion===2?AtlasTopology.unique(rows):rows).map(e=>[manifest.topologySchemaVersion===2?AtlasTopology.key(e):e.id,e]));data=[...unique.values(),...(staticStations||[]).filter(s=>b.contains([s.lat,s.lon])).map(s=>({...s,type:s.osm_type||'node'}))];overview.clearLayers();render();$('mapstatus').textContent=data.length+' features · hosted OSM data';}catch(e){if(gen===loadGeneration){$('mapstatus').textContent='Static data unavailable; retry Load tracks';}}};
 $('search').onsubmit=ev=>{ev.preventDefault();if(!staticStations){$('results').textContent='Station database loading';return;}const q=$('q').value.trim().toLowerCase();if(!q)return;const a=stationSearch(q).slice(0,40);$('results').innerHTML='';for(const s of a){const b=document.createElement('button');b.className='result';b.textContent=stationLabel(s);b.onclick=()=>{map.setView([s.lat,s.lon],12);L.popup().setLatLng([s.lat,s.lon]).setContent(popup(s)).openOn(map);if(innerWidth<=700)$('panel').classList.add('closed')};$('results').append(b)}if(!a.length)$('results').textContent='No mapped station found.'};
-staticJSON('manifest.json').then(async m=>{if(!Array.isArray(m.cells))throw Error('Invalid manifest');if(![undefined,1,2].includes(m.topologySchemaVersion))throw Error('Unsupported topology schema');manifest=m;$('freshness').textContent=(m.fixture?'SYNTHETIC FIXTURE · ':m.prototype?'UNPUBLISHED PROTOTYPE · ':'')+'Snapshot: '+new Date(m.generated).toISOString().slice(0,10);staticStations=mergeStationRecords(await staticJSON('stations.json'),m.fixture?[]:supplementalStations);if($('projectOverlay').checked)refreshProjectMarkers();$('mapstatus').textContent=m.stations+' mapped station records · hosted railway data · zoom in';$('load').click()}).catch(()=>{$('mapstatus').textContent='Hosted railway database could not be loaded'});
+async function loadHostedSnapshot(){
+ const request=++manifestRequest;
+ try{
+  const m=await staticJSON('manifest.json');if(request!==manifestRequest)return;
+  if(!Array.isArray(m.cells))throw Error('Invalid manifest');if(![undefined,1,2].includes(m.topologySchemaVersion))throw Error('Unsupported topology schema');
+  await snapshotTransport.validateBinding(m);if(request!==manifestRequest)return;
+  if(manifest){loadGeneration++;beginRailSelection();overviewFeatures=null;overview.clearLayers();local.clearLayers();data=[];displaySnapshot=null;snapshotTransport.clear();}
+  manifest=m;staticStations=null;stationSnapshot=null;
+  $('freshness').textContent=(m.fixture?'SYNTHETIC FIXTURE · ':m.prototype?'UNPUBLISHED PROTOTYPE · ':'')+'Snapshot: '+new Date(m.generated).toISOString().slice(0,10);
+  const rows=await staticJSON('stations.json',m);if(request!==manifestRequest||manifest!==m)return;
+  staticStations=mergeStationRecords(rows,m.fixture?[]:supplementalStations);stationSnapshot=m;
+  if($('projectOverlay').checked)refreshProjectMarkers();$('mapstatus').textContent=m.stations+' mapped station records · hosted railway data · zoom in';$('load').click();
+ }catch(e){if(request===manifestRequest)$('mapstatus').textContent='Hosted railway database could not be loaded: '+e.message;}
+}
+loadHostedSnapshot();
 
 
 const overview=L.layerGroup().addTo(map);let overviewFeatures=null;
-async function drawOverview(gen){try{if(!overviewFeatures){$('mapstatus').textContent='Loading nationwide overview…';let r;try{r=await staticJSON('overview.json')}catch(e){const keys=manifest.cells;const all=new Map();for(let i=0;i<keys.length;i+=12){if(gen!==loadGeneration)return;const group=await Promise.all(keys.slice(i,i+12).map(k=>staticJSON(k+'.json')));for(const f of group.flat()){const key=manifest.topologySchemaVersion===2?AtlasTopology.key(f):f.id;if(all.has(key)||!f.geometry?.length)continue;const p=f.geometry.map(p=>[p.lat,p.lon]);all.set(key,{tags:f.tags,geometry:p.filter((_,i)=>i===0||i===p.length-1||i%8===0)})}}r=[...all.values()]}overviewFeatures=r;}if(gen!==loadGeneration)return;data=[];trackEvidence=new Map();displayOffsets=new Map();local.clearLayers();highlight.clearLayers();overview.clearLayers();updateTrackLegend(true);const grouped=new Map();for(const f of overviewFeatures){const s=symbol(f.tags||{}),k=s.c+'|'+(s.dash||'')+'|'+Math.min(s.n,3);if(!grouped.has(k))grouped.set(k,{s,lines:[]});grouped.get(k).lines.push(f.geometry)}for(const {s,lines} of grouped.values()){L.polyline(lines,{color:s.c,weight:1.5+(Math.min(s.n,3)-1),opacity:.8,dashArray:s.dash,interactive:false}).addTo(overview);}$('mapstatus').textContent='All India · zoom for selectable tracks';}catch(e){if(gen===loadGeneration)$('mapstatus').textContent='Overview not available; zoom in for hosted tracks'}}
+async function drawOverview(gen){const snapshot=manifest;try{if(!overviewFeatures){$('mapstatus').textContent='Loading nationwide overview…';let r;try{r=await staticJSON('overview.json',snapshot)}catch(e){if(gen!==loadGeneration||manifest!==snapshot)return;if(snapshot?.restrictionEvidenceVersion===1)throw e;const keys=snapshot.cells;const all=new Map();for(let i=0;i<keys.length;i+=12){if(gen!==loadGeneration)return;const group=await Promise.all(keys.slice(i,i+12).map(k=>staticJSON(k+'.json',snapshot)));if(gen!==loadGeneration||manifest!==snapshot)return;for(const f of group.flat()){const key=manifest.topologySchemaVersion===2?AtlasTopology.key(f):f.id;if(all.has(key)||!f.geometry?.length)continue;const p=f.geometry.map(p=>[p.lat,p.lon]);all.set(key,{tags:f.tags,geometry:p.filter((_,i)=>i===0||i===p.length-1||i%8===0)})}}r=[...all.values()]}if(gen!==loadGeneration||manifest!==snapshot)return;overviewFeatures=r;}if(gen!==loadGeneration||manifest!==snapshot)return;data=[];trackEvidence=new Map();displayOffsets=new Map();local.clearLayers();highlight.clearLayers();overview.clearLayers();updateTrackLegend(true);const grouped=new Map();for(const f of overviewFeatures){const s=symbol(f.tags||{}),k=s.c+'|'+(s.dash||'')+'|'+Math.min(s.n,3);if(!grouped.has(k))grouped.set(k,{s,lines:[]});grouped.get(k).lines.push(f.geometry)}for(const {s,lines} of grouped.values()){L.polyline(lines,{color:s.c,weight:1.5+(Math.min(s.n,3)-1),opacity:.8,dashArray:s.dash,interactive:false}).addTo(overview);}$('mapstatus').textContent='All India · zoom for selectable tracks';}catch(e){if(gen===loadGeneration&&manifest===snapshot)$('mapstatus').textContent=snapshot?.restrictionEvidenceVersion===1?'Overview verification failed; retry overview or zoom in for verified hosted tracks':'Overview not available; zoom in for hosted tracks'}}
 
 let routeStart=null,routeEnd=null,routeVersion=0;
 const routeLayer=L.layerGroup().addTo(map);
@@ -123,7 +185,7 @@ const anchorPreview=L.layerGroup().addTo(map);
 let routeOwnedPopup=null,returnToTrackChoice=null;
 async function offerTrackChoices(a,b,token){
  const snapshot=manifest,box=$('routeChoices');
- const result=await AtlasTopology.loadAnchorChoices(snapshot,a,b,k=>staticJSON(k+'.json'),{active:()=>token===routeVersion&&manifest===snapshot});
+ const result=await AtlasTopology.loadAnchorChoices(snapshot,a,b,k=>staticJSON(k+'.json',snapshot),{active:()=>token===routeVersion&&manifest===snapshot});
  if(token!==routeVersion||manifest!==snapshot||result.status!=='ok')return;
  const needs=result.choices.map(x=>['attachment-ambiguous','attachment-unresolved'].includes(x.status));
  if(!needs.some(Boolean)||result.choices.some((x,i)=>needs[i]?!x.candidates.length:x.status!=='ok'))return;
@@ -146,22 +208,23 @@ async function offerTrackChoices(a,b,token){
  box.append(confirm);
 }
 async function selectTopologyRoute(a,b,token,selections=[]){
+ const snapshot=manifest;if(stationSnapshot!==snapshot){$('routeStatus').textContent='Snapshot changed; reload and choose stations again.';return;}
  $('routeStatus').textContent='Tracing bounded node-ID railway graph…';
  try{
-  const r=await AtlasTopology.loadRoute(manifest,a,b,k=>staticJSON(k+'.json'),{active:()=>token===routeVersion,selections});
-  if(token!==routeVersion||r.status==='cancelled')return;
+  const r=await AtlasTopology.loadRoute(snapshot,a,b,k=>staticJSON(k+'.json',snapshot),{active:()=>token===routeVersion&&manifest===snapshot,selections});
+  if(token!==routeVersion||manifest!==snapshot||r.status==='cancelled')return;
   if(r.status!=='ok'){
-   const detail={'attachment-missing':'Station could not be attached within 500 m','attachment-ambiguous':'Ambiguous station attachment; no route drawn','attachment-unresolved':'No graph-backed explicit station association; automatic route unresolved','selected-anchor-invalid':'Selected track is stale or ineligible; choose stations again','attachment-conflict':'Station node evidence conflicts; no route drawn','attachment-network-blocked':'Unsupported or conflicting station network','endpoint-neighborhood-incomplete':'Endpoint attachment neighborhoods incomplete; no route drawn','no-path':'No connected mapped node-ID path in loaded data'}[r.detail||r.status]||'No connected path';
-   $('routeStatus').textContent=(r.status==='incomplete'?'Search incomplete (48-tile bound); ': '')+detail+' · '+r.loaded+'/'+r.total+' tiles; no straight-line substitute. '+gradeWarning(r);
+   const detail={'attachment-missing':'Station could not be attached within 500 m','attachment-ambiguous':'Ambiguous station attachment; no route drawn','attachment-unresolved':'No graph-backed explicit station association; automatic route unresolved','selected-anchor-invalid':'Selected track is stale or ineligible; choose stations again','restriction-evidence-unverified':'Track restriction evidence unverified; routing disabled for this snapshot. Individual segments remain selectable','attachment-conflict':'Station node evidence conflicts; no route drawn','attachment-network-blocked':'Unsupported or conflicting station network','endpoint-neighborhood-incomplete':'Endpoint attachment neighborhoods incomplete; no route drawn','no-path':'No connected mapped node-ID path in loaded data'}[r.detail||r.status]||'No connected path';
+   $('routeStatus').textContent=(r.status==='incomplete'?'Search incomplete (48-tile bound); ': '')+detail+(Number.isInteger(r.loaded)&&Number.isInteger(r.total)?' · '+r.loaded+'/'+r.total+' tiles':'')+'; no straight-line substitute. '+gradeWarning(r);
    if(['attachment-ambiguous','attachment-unresolved'].includes(r.status)||(selections.some(Boolean)&&['no-path','selected-anchor-invalid','incomplete'].includes(r.status)))await offerTrackChoices(a,b,token);
    return;
   }
   selected=null;highlight.clearLayers();const line=L.polyline(r.points,{color:'#e49b00',weight:6,opacity:.95,interactive:false}).addTo(routeLayer);line.bringToFront();
-  const label=stationName(a)+' – '+stationName(b),evidence=[r.bounded?'bounded search; not nationwide shortest':'all available tiles searched',r.unknownGauge?'unknown gauge evidence':'gauge '+(r.gauge||'unknown'),r.unknownNetwork?'network tags unverified on part of path':'IR/suburban network tags (not official verification)',...r.attachments.map(x=>x.mode+' ('+Math.round(x.metres)+' m)'), 'not official mileage',gradeWarning(r)].filter(Boolean).join(' · ');
+  const label=stationName(a)+' – '+stationName(b),evidence=[r.bounded?'bounded search; not nationwide shortest':'all available tiles searched',r.unknownGauge?'unknown gauge evidence':'gauge '+(r.gauge||'unknown'),r.unknownAccess?'access unknown on part of mapped path':'mapped access tags only',r.unknownDirection?'direction unknown on part of mapped path':'mapped direction tags only','not operational permission',r.unknownNetwork?'network tags unverified on part of path':'IR/suburban network tags (not official verification)',...r.attachments.map(x=>x.mode+' ('+Math.round(x.metres)+' m)'), 'not official mileage',gradeWarning(r)].filter(Boolean).join(' · ');
   $('routeStatus').textContent=label+' · '+r.km.toFixed(2)+' km mapped path · '+evidence;
   map.fitBounds(line.getBounds(),{padding:[35,35],maxZoom:12});if(innerWidth<=700)$('panel').classList.add('closed');
   (routeOwnedPopup=L.popup()).setLatLng(r.points[Math.floor(r.points.length/2)]).setContent('<b>'+esc(label)+'</b><p>Connected node-ID mapped railway: '+r.km.toFixed(2)+' km</p><small>'+esc(evidence)+'</small>').openOn(map);return r;
- }catch(e){if(token===routeVersion)$('routeStatus').textContent='Route unavailable: '+e.message}
+ }catch(e){if(token===routeVersion&&manifest===snapshot)$('routeStatus').textContent='Route unavailable: '+e.message+'; reload and choose stations again.'}
 }
 function routeClear(){routeVersion++;returnToTrackChoice=null;if(routeOwnedPopup&&map.hasLayer(routeOwnedPopup))map.closePopup(routeOwnedPopup);routeOwnedPopup=null;routeLayer.clearLayers();anchorPreview.clearLayers();$('routeChoices')?.replaceChildren();$('routeStatus').textContent='Enter two exact station codes or names.'}
 async function selectRoute(a,b){beginRailSelection();const token=++routeVersion;routeLayer.clearLayers();if(!a||!b||a.id===b.id){$('routeStatus').textContent='Choose two distinct mapped stations using exact codes or names.';return}if(!stationRoutingEligible(a)||!stationRoutingEligible(b)){$('routeStatus').textContent='Routing unsupported for selected station: '+[a,b].filter(s=>!stationRoutingEligible(s)).map(s=>stationName(s)+' ('+stationIdentity(s).description+')').join('; ');return}if(manifest.topologySchemaVersion===2)return selectTopologyRoute(a,b,token);const lo=Math.floor(Math.min(a.lat,b.lat)-.35),hi=Math.floor(Math.max(a.lat,b.lat)+.35),left=Math.floor(Math.min(a.lon,b.lon)-.35),right=Math.floor(Math.max(a.lon,b.lon)+.35);const keys=manifest.cells.filter(k=>{const [y,x]=k.split('_').map(Number);return y>=lo&&y<=hi&&x>=left&&x<=right});if(keys.length>48){$('routeStatus').textContent='Route area too large; local tracing supports at most 48 tiles. Select closer stations.';return} $('routeStatus').textContent='Tracing mapped operational railway…';try{const chunks=await Promise.all(keys.map(k=>staticJSON(k+'.json')));if(token!==routeVersion)return;const ways=[...new Map(chunks.flat().map(w=>[w.id,w])).values()];const result=railwayPath(ways,a,b);if(!result){$('routeStatus').textContent='No connected mapped path found in this area. No straight-line substitute used.';return}selected=null;highlight.clearLayers();const line=L.polyline(result.points,{color:'#e49b00',weight:6,opacity:.95,interactive:false}).addTo(routeLayer);line.bringToFront();const label=stationName(a)+' – '+stationName(b);$('routeStatus').textContent=label+' · '+result.km.toFixed(2)+' km mapped path (not official mileage; legacy coordinate topology and lifecycle evidence provisional)'+([a,b].some(s=>stationIdentity(s).scope==='unknown')?' · endpoint network unverified':'');map.fitBounds(line.getBounds(),{padding:[35,35],maxZoom:12});if(innerWidth<=700)$('panel').classList.add('closed');(routeOwnedPopup=L.popup()).setLatLng(result.points[Math.floor(result.points.length/2)]).setContent('<b>'+esc(label)+'</b><p>Connected mapped railway: '+result.km.toFixed(2)+' km</p><small>Connected operational OSM path within loaded area, with nearby platform alternatives considered; not an official route or mileage. Station endpoints projected onto tracks within 500 m. Off-track distance excluded. Network tags are unverified; metro and conflicting network endpoints are excluded.</small>').openOn(map);return result}catch(e){if(token===routeVersion)$('routeStatus').textContent='Route unavailable: '+e.message}}
@@ -181,18 +244,18 @@ function sectionCandidates(ways,stations,clicked,point){
  const path=[...left.path.reverse().map(k=>nodes.get(k)),tap.p,...right.path.map(k=>nodes.get(k))];return {a:left.s,b:right.s,points:path.map(p=>[p.lat,p.lon]),km:(left.d+tap.d+right.d)/1000}
 }
 let sectionToken=0;
-async function selectTappedSection(e,point,points){const token=++sectionToken;if(manifest?.topologySchemaVersion===2){
- if(!staticStations){showSegment(e,points);return;}
+async function selectTappedSection(e,point,points){const token=++sectionToken,snapshot=manifest;if(snapshot?.topologySchemaVersion===2){
+ if(!staticStations||stationSnapshot!==snapshot||displaySnapshot!==snapshot){showSegment(e,points);$('routeStatus').textContent='Individual segment only; reload current snapshot for section routing.';return;}
  $('routeStatus').textContent='Tracing clicked-edge node-ID station section…';
  try{
-  const r=await AtlasTopology.loadSection(manifest,staticStations.filter(stationRoutingEligible),e,{lat:point.lat,lon:point.lng},k=>staticJSON(k+'.json'),{active:()=>token===sectionToken});
-  if(token!==sectionToken||r.status==='cancelled')return;
+  const r=await AtlasTopology.loadSection(snapshot,staticStations.filter(stationRoutingEligible),e,{lat:point.lat,lon:point.lng},k=>staticJSON(k+'.json',snapshot),{active:()=>token===sectionToken&&manifest===snapshot});
+  if(token!==sectionToken||manifest!==snapshot||r.status==='cancelled')return;
   if(r.status!=='ok'){showSegment(e,points);$('routeStatus').textContent='Individual segment only; section unresolved ('+r.status+'). No inferred connection. '+gradeWarning(r);return;}
   routeClear();selected=null;highlight.clearLayers();L.polyline(r.points,{color:'#e49b00',weight:6,interactive:false}).addTo(routeLayer).bringToFront();
-  const label=stationName(r.a)+' – '+stationName(r.b),evidence=['bounded 35 km approaches; inferred section, not official mileage',r.unknownGauge?'unknown gauge evidence':'gauge '+(r.gauge||'unknown'),r.unknownNetwork?'network tags unverified':'IR/suburban network tags (not official verification)',...r.attachments,gradeWarning(r)].filter(Boolean).join(' · ');
+  const label=stationName(r.a)+' – '+stationName(r.b),evidence=['bounded 35 km approaches; inferred section, not official mileage',r.unknownGauge?'unknown gauge evidence':'gauge '+(r.gauge||'unknown'),r.unknownAccess?'access unknown on part of mapped path':'mapped access tags only',r.unknownDirection?'direction unknown on part of mapped path':'mapped direction tags only','not operational permission',r.unknownNetwork?'network tags unverified':'IR/suburban network tags (not official verification)',...r.attachments,gradeWarning(r)].filter(Boolean).join(' · ');
   $('routeStatus').textContent=label+' · '+r.km.toFixed(2)+' km mapped section · '+evidence;$('mapstatus').textContent=label;
   L.popup().setLatLng(point).setContent('<b>'+esc(label)+'</b><p>Clicked-edge mapped station section: '+r.km.toFixed(2)+' km</p><p>'+esc(trackDescription(e))+'</p><small>'+esc(evidence)+'</small>').openOn(map);
- }catch(err){if(token===sectionToken){showSegment(e,points);$('routeStatus').textContent='Individual segment only; section data unavailable.';}}
+ }catch(err){if(token===sectionToken&&manifest===snapshot){showSegment(e,points);$('routeStatus').textContent='Individual segment only; section data unavailable. Reload current snapshot.';}}
  return;
 }if(AtlasTopology.lifecycle(e.tags)!=='operational'){showSegment(e,points);return}if(!manifest||!staticStations){showSegment(e,points);return}try{const y=Math.floor(point.lat),x=Math.floor(point.lng),keys=manifest.cells.filter(k=>{const [a,b]=k.split('_').map(Number);return Math.abs(a-y)<=1&&Math.abs(b-x)<=1});const chunks=await Promise.all(keys.map(k=>staticJSON(k+'.json')));if(token!==sectionToken)return;const ways=[...new Map(chunks.flat().map(w=>[w.id,w])).values()];const r=sectionCandidates(ways,staticStations,e,point);if(!r){showSegment(e,points);$('mapstatus').textContent='Segment selected · station section could not be resolved';return}routeClear();selected=null;highlight.clearLayers();L.polyline(r.points,{color:'#e49b00',weight:6,interactive:false}).addTo(routeLayer).bringToFront();const label=stationName(r.a)+' – '+stationName(r.b);$('routeStatus').textContent=label+' · '+r.km.toFixed(2)+' km mapped section'+([r.a,r.b].some(s=>stationIdentity(s).scope==='unknown')?' · endpoint network unverified':'');$('mapstatus').textContent=label;L.popup().setLatLng(point).setContent('<b>'+esc(label)+'</b><p>Mapped station section: '+r.km.toFixed(2)+' km</p><p>'+esc(trackDescription(e))+'</p><small>Nearest connected station approaches along the selected alignment; inferred, not official mileage. Unsupported/conflicting network endpoints excluded; unknown tags remain provisional.</small>').openOn(map)}catch(err){if(token===sectionToken)showSegment(e,points)}}
 const sectionClear=$('atlasclear').onclick;$('atlasclear').onclick=()=>{sectionToken++;sectionClear()};
@@ -228,16 +291,17 @@ async function traceProjectCorridor(p){
 
 
 async function traceTopologyProject(p,a,b,token){
+ const snapshot=manifest;if(stationSnapshot!==snapshot){$('projectMapStatus').textContent='Reload current snapshot; endpoint references only.';return;}
  $('projectMapStatus').textContent='Tracing existing operational node-ID railway; not proposed track geometry…';
  try{
-  const r=await AtlasTopology.loadRoute(manifest,a,b,k=>staticJSON(k+'.json'),{active:()=>token===projectTraceVersion});
-  if(token!==projectTraceVersion||r.status==='cancelled')return;
+  const r=await AtlasTopology.loadRoute(snapshot,a,b,k=>staticJSON(k+'.json',snapshot),{active:()=>token===projectTraceVersion&&manifest===snapshot});
+  if(token!==projectTraceVersion||manifest!==snapshot||r.status==='cancelled')return;
   if(r.status!=='ok'){$('projectMapStatus').textContent='Existing corridor unresolved ('+r.status+'); endpoint references only. '+gradeWarning(r);return;}
   if(p.km!==null&&(r.km<p.km*.65||r.km>p.km*1.35)){$('projectMapStatus').textContent='Mapped route length differs substantially from reported project length; corridor not drawn.';return;}
-  const evidence=(r.bounded?'Bounded search; not nationwide shortest. ':'')+(r.unknownGauge?'Unknown gauge evidence. ':'')+(r.unknownNetwork?'Network tags unverified. ':'')+'Not a verified construction alignment, project boundary, or official mileage. '+gradeWarning(r);
+  const evidence=(r.bounded?'Bounded search; not nationwide shortest. ':'')+(r.unknownGauge?'Unknown gauge evidence. ':'')+(r.unknownNetwork?'Network tags unverified. ':'')+(r.unknownAccess?'Access unknown. ':'Mapped access tags only. ')+(r.unknownDirection?'Direction unknown. ':'Mapped direction tags only. ')+'Not operational permission. Not a verified construction alignment, project boundary, or official mileage. '+gradeWarning(r);
   const line=L.polyline(r.points,{color:'#425f91',weight:5,opacity:.85,dashArray:'5 5',interactive:true}).bindPopup('<b>'+esc(p.name)+'</b><p>Existing operational corridor reference: '+r.km.toFixed(2)+' km mapped distance</p><small>'+esc(evidence)+'</small><p><a target="_blank" rel="noopener noreferrer" href="'+esc(p.url)+'">Official project source</a></p>').addTo(projectCorridorLayer);
   map.fitBounds(line.getBounds(),{padding:[35,35],maxZoom:11});$('projectMapStatus').textContent=p.name+' · '+r.km.toFixed(2)+' km existing railway reference; construction alignment not verified. '+evidence;$('mapstatus').textContent='Existing corridor reference, not construction';
- }catch(e){if(token===projectTraceVersion)$('projectMapStatus').textContent='Corridor data unavailable; endpoint references only.';}
+ }catch(e){if(token===projectTraceVersion&&manifest===snapshot)$('projectMapStatus').textContent='Corridor data unavailable; endpoint references only.';}
 }
 function renderProjects(){const rows=filteredProjects();$('projectList').innerHTML='<p class="note">'+rows.length+' of '+officialProjects.length+' source-dated projects</p>'+rows.map(p=>'<div class="result" style="border-bottom:1px solid #ddd;padding:8px 0"><b>'+esc(p.name)+'</b><div>'+esc(p.type)+(p.km===null?'':' · '+p.km+' km')+'</div><div>'+esc(p.status)+'</div><small>Reported '+esc(p.date)+' · <a href="'+esc(p.url)+'" target="_blank" rel="noopener noreferrer">Official PIB source</a></small><div class="row"><button type="button" data-project="'+officialProjects.indexOf(p)+'">Locate endpoints</button>'+ (isExistingCorridorProject(p)?'<button type="button" data-corridor="'+officialProjects.indexOf(p)+'">Trace existing corridor</button>':'')+'</div></div>').join('');for(const b of $('projectList').querySelectorAll('[data-project]'))b.onclick=()=>focusProject(officialProjects[Number(b.dataset.project)]);for(const b of $('projectList').querySelectorAll('[data-corridor]'))b.onclick=()=>traceProjectCorridor(officialProjects[Number(b.dataset.corridor)]);refreshProjectMarkers()}
 $('projectQuery').addEventListener('input',renderProjects);$('projectOverlay').onchange=refreshProjectMarkers;renderProjects();

@@ -29,12 +29,93 @@ on:
         description: 'Owner verified existing free artifact/Packages headroom of at least 200 MiB; no paid usage'
         type: boolean
         default: false
+      stage_review_confirmed:
+        description: 'Lead approved stage for this exact candidate and source after association/resource go-no-go'
+        type: boolean
+        default: false
       candidate_sha:
-        description: 'Exact reviewed candidate commit (stage/source-evidence)'
+        description: 'Exact reviewed candidate commit for selected mode'
         type: string
 permissions:
   contents: read
 jobs:
+  browser:
+    if: github.event.repository.private == false && github.event_name == 'workflow_dispatch' && inputs.mode == 'test' && github.ref == 'refs/heads/dev-p0-integrated'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    concurrency:
+      group: railway-candidate-staging
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Exact reviewed integrated revision and zero-storage gate
+        env:
+          CANDIDATE_SHA: ${{ inputs.candidate_sha }}
+          SOURCE_NAME: ${{ inputs.source_name }}
+          FREE_STORAGE_CONFIRMED: ${{ inputs.free_storage_confirmed }}
+          STAGE_REVIEW_CONFIRMED: ${{ inputs.stage_review_confirmed }}
+        run: |
+          set -euo pipefail
+          test "$GITHUB_EVENT_NAME" = workflow_dispatch
+          test "$GITHUB_REF" = refs/heads/dev-p0-integrated
+          [[ "$CANDIDATE_SHA" =~ ^[a-f0-9]{40}$ ]]
+          test "$CANDIDATE_SHA" = "$GITHUB_SHA"
+          test "$CANDIDATE_SHA" = "$(git rev-parse HEAD)"
+          test -z "$SOURCE_NAME"
+          test "$FREE_STORAGE_CONFIRMED" = false
+          test "$STAGE_REVIEW_CONFIRMED" = false
+          python -c 'import json; assert json.load(open("vercel.json"))["git"]["deploymentEnabled"] == {"dev-p0-fixture-only":False,"dev-p0-integrated":False}'
+      - name: Compare actual UI identity policy with Python audit
+        run: node tests/station_identity_parity.cjs
+      - name: Reference topology contract and encoding baseline
+        run: node tests/topology_contract.cjs
+      - name: Selected anchor and station association fixture contracts
+        run: |
+          node tests/selected_anchor.cjs
+          node tests/explicit_station_routing.cjs
+          node tests/track_source_51.cjs
+          PYTHONPATH=scripts python tests/station_association_test.py -v
+      - name: Historical replay disposition
+        run: echo "::notice::Historical #51 artifact expired 2026-12-14; nationwide replay NOT RUN; no nationwide download or artifact retrieval."
+      - name: Actual isolated extractor v3 synthetic PBF
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y osmium-tool
+          python -m pip install osmium==4.4.0
+          python tests/test_filter_railway.py -v
+          python tests/test_raw_stop_incidence.py -v
+          python tests/test_extract_topology.py -v
+          PYTHONPATH=tools python tests/test_p0_restriction_pbf.py -v
+      - name: Pinned baseline railway coverage and synthetic comparison
+        run: |
+          python tests/test_overview_guard.py -v
+          python tests/test_railway_coverage.py -v
+          git fetch --no-tags --depth=1 origin 7a6e8504d40702ac2afa7b52cb787f3681dac608
+          python tests/test_stage_resources.py -v
+          python tests/test_stage_candidate.py -v
+          node --check tests/fresh_snapshot.cjs
+          node --check tests/fresh_snapshot_browser.cjs
+          python tools/railway_coverage.py --baseline data
+      - run: npm install --no-save playwright@1.56.1 leaflet@1.9.4
+      - run: npx playwright install --with-deps chromium
+      - name: Test checked-out candidate locally
+        env:
+          ATLAS_URL: http://127.0.0.1:8080/
+          ATLAS_FIXTURE_ONLY: "1"
+        run: |
+          set -euo pipefail
+          python -m http.server 8080 --bind 127.0.0.1 > "$RUNNER_TEMP/atlas-http.log" 2>&1 &
+          server=$!
+          trap 'kill "$server" || true' EXIT
+          curl --retry 10 --retry-connrefused --retry-delay 1 --fail --silent "$ATLAS_URL" -o /dev/null
+          node tests/browser.cjs
+          node tests/topology_browser.cjs
+          node tests/fresh_snapshot_browser_fixture.cjs
+
+
   pbf_fixture:
     if: github.event.repository.private == false && github.event_name == 'workflow_dispatch' && inputs.mode == 'pbf-fixture' && github.ref == 'refs/heads/dev-p0-fixture-only'
     runs-on: ubuntu-24.04
@@ -151,7 +232,7 @@ jobs:
 
   stage:
     # Manual, exact candidate branch only. Never PR/push/schedule or main.
-    if: github.event.repository.private == false && github.event_name == 'workflow_dispatch' && inputs.mode == 'stage' && github.ref == 'refs/heads/dev-raw-stop-incidence'
+    if: github.event.repository.private == false && github.event_name == 'workflow_dispatch' && inputs.mode == 'stage' && inputs.stage_review_confirmed == true && inputs.free_storage_confirmed == true && github.ref == 'refs/heads/dev-p0-integrated'
     runs-on: ubuntu-24.04
     # #72 sustained ~0.505 MB/s; keep ~45 minutes for generation and review.
     timeout-minutes: 120
@@ -178,7 +259,7 @@ jobs:
           set -euo pipefail
           runs=$(curl --fail --silent --show-error --proto '=https' "https://api.github.com/repos/$GITHUB_REPOSITORY/actions/workflows/browser.yml/runs?head_sha=$GITHUB_SHA&event=workflow_dispatch&status=success&per_page=100")
           found=false
-          for id in $(jq -r --arg sha "$GITHUB_SHA" '.workflow_runs[] | select(.head_sha == $sha and .head_branch == "dev-raw-stop-incidence") | .id' <<< "$runs"); do
+          for id in $(jq -r --arg sha "$GITHUB_SHA" '.workflow_runs[] | select(.head_sha == $sha and .head_branch == "dev-p0-integrated") | .id' <<< "$runs"); do
             [[ "$id" != "$GITHUB_RUN_ID" ]] || continue
             jobs=$(curl --fail --silent --show-error --proto '=https' "https://api.github.com/repos/$GITHUB_REPOSITORY/actions/runs/$id/jobs")
             if jq -e '.jobs | any(.name == "browser" and .conclusion == "success")' <<< "$jobs" >/dev/null; then
