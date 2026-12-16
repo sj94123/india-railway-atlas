@@ -26,7 +26,7 @@ async function openFixture(browser){
  await p.waitForFunction(()=>$('mapstatus').textContent.includes('All India'));
  assert.equal(await p.evaluate(()=>L.version),'1.9.4');
  assert.match(await p.locator('#freshness').innerText(),/SYNTHETIC FIXTURE/);
- await p.evaluate(()=>map.setView([22.7,75.855],13,{animate:false}));
+ await p.evaluate(()=>{map.setView([22.7,75.855],13,{animate:false});});
  await p.waitForFunction(()=>$('mapstatus').textContent.includes('hosted OSM data')&&data.filter(w=>w.geometry).length===2);
  return {p,errors};
 }
@@ -65,7 +65,7 @@ async function setRows(p,rows,preserveSelection=false){
  return visiblePoints(p,rows.map(w=>w.id));
 }
 async function selectSegment(p,q,touch=false){
- await p.evaluate(()=>map.closePopup());
+ await p.evaluate(()=>{map.closePopup();});
  if(touch)await p.touchscreen.tap(q.x,q.y);else await p.mouse.click(q.x,q.y);
  const popup=p.locator('.leaflet-popup-content').filter({hasText:'Mapped railway segment'});
  await popup.waitFor({timeout:5000});
@@ -83,7 +83,7 @@ async function denseDiagnostic(browser){
   await fixtureNetwork(p);
   await p.goto(process.env.ATLAS_URL,{waitUntil:'domcontentloaded'});
   await p.waitForFunction(()=>$('mapstatus').textContent.includes('All India'));
-  await p.evaluate(()=>map.setView([19.076,72.8777],12,{animate:false}));
+  await p.evaluate(()=>{map.setView([19.076,72.8777],12,{animate:false});});
   await p.waitForFunction(()=>$('mapstatus').textContent.includes('hosted OSM data')&&railHitTargets.length>0);
   await p.locator('#tapMode').selectOption('segment');
   const setup=await p.evaluate(()=>{
@@ -114,7 +114,7 @@ async function denseDiagnostic(browser){
   });
   assert.equal(setup.count,setup.active,'registry must contain only currently rendered local targets');
   assert.ok(setup.samples.length>=5,'dense diagnostic needs at least five visible sample locations');
-  for(const q of setup.samples){await p.evaluate(()=>map.closePopup());await p.mouse.click(q.x,q.y);}
+  for(const q of setup.samples){await p.evaluate(()=>{map.closePopup();});await p.mouse.click(q.x,q.y);}
   const timings=await p.evaluate(()=>window.p1ResolverTimings);
   assert.ok(timings.length>=5,'actual clicks must execute resolver');
   assert.ok(timings.every(t=>Number.isFinite(t.ms)&&t.ms>=0&&t.targets===setup.count));
@@ -165,7 +165,7 @@ async function denseDiagnostic(browser){
   await p.locator('#tapMode').selectOption('section');
   points=await setRows(p,[b,a]);
   for(const q of points){
-   await p.evaluate(()=>map.closePopup());
+   await p.evaluate(()=>{map.closePopup();});
    await p.mouse.click(q.x,q.y);
    await p.locator('.leaflet-popup-content').filter({hasText:'Clicked-edge mapped station section'}).waitFor({timeout:10000});
    const expected=[a,b].find(w=>w.id===q.id),label=q.id===a.id?'North':'South';
@@ -190,7 +190,7 @@ async function denseDiagnostic(browser){
   assert.equal(await p.evaluate(()=>local.getLayers().length),0);
   await p.locator('#atlasload').click();
   await p.waitForFunction(()=>railHitTargets.length===2&&railHitTargets.every(t=>map.hasLayer(t.hit)));
-  await p.evaluate(()=>map.setView([22.5,80],5,{animate:false}));
+  await p.evaluate(()=>{map.setView([22.5,80],5,{animate:false});});
   await p.waitForFunction(()=>$('mapstatus').textContent.includes('All India')&&railHitTargets.length===0&&local.getLayers().length===0);
   assert.deepEqual(errors,[]);
   await p.close();
