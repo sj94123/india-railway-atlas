@@ -79,7 +79,8 @@ jobs:
           node tests/track_source_51.cjs
           PYTHONPATH=scripts python tests/station_association_test.py -v
       - name: Historical replay disposition
-        run: echo "::notice::Historical #51 artifact expired 2026-12-14; nationwide replay NOT RUN; no nationwide download or artifact retrieval."
+        run: |
+          echo "::notice::Historical #51 artifact expired 2026-12-14; nationwide replay NOT RUN; no nationwide download or artifact retrieval."
       - name: Actual isolated extractor v3 synthetic PBF
         run: |
           sudo apt-get update -q
@@ -114,6 +115,7 @@ jobs:
           node tests/browser.cjs
           node tests/topology_browser.cjs
           node tests/fresh_snapshot_browser_fixture.cjs
+          node tests/corrupt_overview_browser.cjs
 
 
   pbf_fixture:

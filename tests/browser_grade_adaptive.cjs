@@ -56,7 +56,7 @@ test('distinct section edge-incidence fixture retains distant endpoint dependenc
 });
 test('bounded 48 tile expansion retains both verified disconnected endpoints; old empty graph fails closed earlier',async()=>{
  const aa=[501,20.5,70.5],bb=[502,29.5,79.5],A=station(aa),B=station(bb),left=make(801,[aa,[503,20.5,70.51]]),right=make(802,[[504,29.5,79.49],bb]),cells=Array.from({length:100},(_,i)=>(20+Math.floor(i/10))+'_'+(70+i%10)),calls=[];const m=manifest(cells,[left,right],[[A,'501'],[B,'502']]);
- const r=await T.loadRoute(m,A,B,async k=>{calls.push(k);return k==='20_70'?[left]:k==='29_79'?[right]:[];});assert.equal(r.status,'incomplete');assert.equal(r.loaded,48);assert.equal(calls.length,48);assert.ok(calls.slice(0,2).includes('20_70')&&calls.slice(0,2).includes('29_79'));
+ const r=await T.loadRoute(m,A,B,async k=>{calls.push(k);return k==='20_70'?[left]:k==='29_79'?[right]:[];});assert.equal(r.status,'incomplete');assert.equal(r.endpointTiles,2);assert.equal(r.loaded,48);assert.equal(calls.length,48);assert.ok(calls.slice(0,2).includes('20_70')&&calls.slice(0,2).includes('29_79'));
  const emptyCalls=[];const old=await T.loadRoute(marker(cells),A,B,async k=>{emptyCalls.push(k);return []});assert.equal(old.status,'attachment-unresolved');assert.ok(emptyCalls.length<48);
 });
 test('six retained real grade runs: explicit track choices, original tags unchanged, not station claims',async()=>{
