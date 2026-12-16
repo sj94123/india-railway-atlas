@@ -102,6 +102,26 @@ jobs:
           python tools/railway_coverage.py --baseline data
       - run: npm install --no-save playwright@1.56.1 leaflet@1.9.4
       - run: npx playwright install --with-deps chromium
+      - name: Reproduce wrong track identity on exact frozen candidate
+        env:
+          ATLAS_URL: http://127.0.0.1:8081/
+          ATLAS_FIXTURE_ONLY: "1"
+          P1_EXPECT_WRONG_ID: "1"
+        run: |
+          set -euo pipefail
+          frozen=4364b1f578cbdb7fdb76c31fa783a0f7c112c708
+          git fetch --no-tags --depth=1 origin "$frozen"
+          test "$(git rev-parse FETCH_HEAD)" = "$frozen"
+          old_root=$(mktemp -d "$RUNNER_TEMP/atlas-frozen.XXXXXX")
+          server=
+          trap 'if [ -n "$server" ]; then kill "$server" || true; fi; rm -rf -- "$old_root"' EXIT
+          git archive "$frozen" | tar -x -C "$old_root"
+          test "$(git hash-object "$old_root/index.html")" = "$(git rev-parse "$frozen:index.html")"
+          python -m http.server 8081 --bind 127.0.0.1 --directory "$old_root" > "$RUNNER_TEMP/atlas-frozen-http.log" 2>&1 &
+          server=$!
+          curl --retry 10 --retry-connrefused --retry-delay 1 --fail --silent "$ATLAS_URL" -o /dev/null
+          node tests/p1_track_hit_browser.cjs | tee "$RUNNER_TEMP/p1-old-red.log"
+          grep -q '^EXPECTED_OLD_WRONG_ID ' "$RUNNER_TEMP/p1-old-red.log"
       - name: Test checked-out candidate locally
         env:
           ATLAS_URL: http://127.0.0.1:8080/
@@ -116,6 +136,7 @@ jobs:
           node tests/topology_browser.cjs
           node tests/fresh_snapshot_browser_fixture.cjs
           node tests/corrupt_overview_browser.cjs
+          node tests/p1_track_hit_browser.cjs
 
 
   pbf_fixture:

@@ -18,7 +18,8 @@ function policy(url,origin,leafletDir){
 async function fixtureNetwork(page){
  if(process.env.ATLAS_FIXTURE_ONLY!=='1')return;
  const origin=new URL(process.env.ATLAS_URL).origin;
- assert.equal(origin,'http://127.0.0.1:8080','fixture-only tests must use loopback');
+ const expectedOrigin=process.env.P1_EXPECT_WRONG_ID==='1'?'http://127.0.0.1:8081':'http://127.0.0.1:8080';
+ assert.equal(origin,expectedOrigin,'fixture-only tests must use the exact assigned loopback origin');
  const leafletDir=path.dirname(require.resolve('leaflet/dist/leaflet.js'));
  assert.equal(require('leaflet/package.json').version,'1.9.4');
  await page.route('**/*',async r=>{
