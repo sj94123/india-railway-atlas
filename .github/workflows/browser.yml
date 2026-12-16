@@ -391,3 +391,54 @@ jobs:
       - name: Report final free disk
         if: always()
         run: df -h "$RUNNER_TEMP"
+
+  preview_audit:
+    # Review-only, exact audit branch; existing test/stage jobs unchanged.
+    if: github.event.repository.private == false && github.event_name == 'workflow_dispatch' && inputs.mode == 'test' && github.ref == 'refs/heads/dev-preview-audit-81'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    concurrency:
+      group: railway-candidate-staging
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+          path: audit
+      - name: Verify review-only dispatch and audit SHA
+        id: gate
+        env:
+          REVIEW_SHA: ${{ inputs.candidate_sha }}
+          SOURCE_NAME: ${{ inputs.source_name }}
+          FREE_STORAGE: ${{ inputs.free_storage_confirmed }}
+          STAGE_REVIEW: ${{ inputs.stage_review_confirmed }}
+        run: |
+          set -euo pipefail
+          test "$GITHUB_RUN_ATTEMPT" = 1
+          test "$REVIEW_SHA" = "$GITHUB_SHA"
+          test "$REVIEW_SHA" = "$(git -C audit rev-parse HEAD)"
+          test "$FREE_STORAGE" = false
+          test "$STAGE_REVIEW" = false
+          [[ -z "$SOURCE_NAME" || "$SOURCE_NAME" = r11137260-v72-once ]]
+          python -c 'import json; assert json.load(open("audit/vercel.json"))["git"]["deploymentEnabled"]["dev-preview-audit-81"] is False'
+      - uses: actions/checkout@v4
+        with:
+          ref: c1f17f6cf29d6ba16892c711488f60d80deac660
+          persist-credentials: false
+          path: candidate
+      - name: Exact candidate and browser tooling
+        working-directory: audit
+        run: |
+          set -euo pipefail
+          test "$(git -C ../candidate rev-parse HEAD)" = c1f17f6cf29d6ba16892c711488f60d80deac660
+          npm install --no-save playwright@1.56.1 leaflet@1.9.4
+          npx playwright install --with-deps chromium
+          node --check tests/deployed_preview_audit.cjs
+      - name: Bounded served-byte identity and browser audit
+        working-directory: audit
+        run: node tests/deployed_preview_audit.cjs ../candidate
+      - name: Separately gated single historical relation diagnostic
+        if: always() && steps.gate.outcome == 'success' && inputs.source_name == 'r11137260-v72-once'
+        working-directory: audit
+        run: timeout 300s python tests/historical_relation_audit.py
