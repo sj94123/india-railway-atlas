@@ -2,7 +2,8 @@
   "git": {
     "deploymentEnabled": {
       "dev-fresh-stage-86": false,
-      "dev-fresh-ephemeral-87": false
+      "dev-fresh-ephemeral-87": false,
+      "dev-association-remediation-88": false
     }
   }
 }

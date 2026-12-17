@@ -26,17 +26,22 @@ async function main(){
   const v=read(k+'.json');cache.set(k,v);if(cache.size>8)cache.delete(cache.keys().next().value);return v;
  }
  const report={status:'review-required-not-accepted',candidateCommit:binding.candidateCommit,source:binding.source,bindingSha256:hash(bytes),engineSha256:hash(engine),stationDenominator:stations.length,coverage:{resolved:0,unresolved:0,noClaim:0,networkBlocked:0},reasons:{},pairs:[],sectionSamples:[]};
+ const sample=stations.filter(s=>!T.networkScope(s.tags).blocked)
+  .map(s=>({s,rank:hash('association-availability-v1:'+String(s.id))}))
+  .sort((a,b)=>a.rank.localeCompare(b.rank)).slice(0,64);
+ report.sourceAvailabilitySample={selection:'lowest SHA256 of versioned station ID among eligible retained stations; descriptive only',counts:{},rows:sample.map(({s})=>({id:String(s.id),type:s.osm_type||null,scope:T.networkScope(s.tags).scope,evidence:T.associationEvidence(m,s).kind,gaugeTagPresent:typeof s.tags?.gauge==='string'}))};
+ for(const s of report.sourceAvailabilitySample.rows)bump(report.sourceAvailabilitySample.counts,s.evidence);
  for(const s of stations){
-  const row=claims.stations[String(s.id)];
   if(T.networkScope(s.tags).blocked){report.coverage.networkBlocked++;bump(report.reasons,'network-blocked');continue;}
-  if(!row){report.coverage.noClaim++;bump(report.reasons,'no-retained-explicit-claim');continue;}
-  if(row.status!=='explicit-claim-pending-incidence'){
-   report.coverage.unresolved++;bump(report.reasons,'rejected-claim');
-   for(const reason of row.reasons||[])bump(report.reasons,'claim:'+reason);continue;
+  const evidence=T.associationEvidence(m,s),row=claims.stations[String(s.id)];
+  if(evidence.kind==='none'){report.coverage.noClaim++;bump(report.reasons,'no-retained-explicit-claim');continue;}
+  if(!['explicit','direct'].includes(evidence.kind)){
+   report.coverage.unresolved++;bump(report.reasons,'rejected-claim');bump(report.reasons,'first:'+evidence.reason);
+   for(const reason of row?.reasons||[])bump(report.reasons,'claim:'+reason);continue;
   }
-  const x=await T.loadAnchorChoices(m,s,s,tile);
-  if(x.status==='ok'&&x.choices[0].status==='ok'){report.coverage.resolved++;bump(report.reasons,'graph-backed-osm-not-official');}
-  else{report.coverage.unresolved++;bump(report.reasons,'pending:'+(x.status==='ok'?x.choices[0].status:x.status));}
+  const x=await T.loadAnchorChoices(m,s,s,tile),choice=x.choices?.[0];
+  if(x.status==='ok'&&choice?.status==='ok'){report.coverage.resolved++;bump(report.reasons,'graph-backed-osm-not-official');bump(report.reasons,'tier:'+evidence.kind);}
+  else{report.coverage.unresolved++;bump(report.reasons,'pending:'+(choice?.status||x.status));bump(report.reasons,'first:'+(choice?.reason||x.status));}
  }
  assert.equal(Object.values(report.coverage).reduce((a,b)=>a+b,0),stations.length);
  function summary(x){
@@ -81,10 +86,7 @@ async function main(){
  }
  report.automaticDirectionalSuccesses=report.pairs.flatMap(p=>p.automatic||[]).filter(v=>v.status==='ok').length;
  report.historicalSelectedDirectionalSuccesses=report.pairs.flatMap(p=>Array.isArray(p.historicalEdgeSelection)?p.historicalEdgeSelection:[]).filter(v=>v.status==='ok').length;
- const complete=(a,b)=>report.pairs.some(p=>p.a===a&&p.b===b&&p.automatic?.length===2&&p.automatic.every(v=>v.status==='ok'));
- const groups={westCentral:[['INDB','DWX'],['DWX','UJN'],['DWX','MKC'],['RTM','NAD'],['BPL','BSL'],['BRC','ST'],['ST','BVI'],['JL','NK']],Delhi:[['NDLS','GZB'],['NDLS','MMCT'],['NZM','CSMT']],eastNortheast:[['HWH','GHY']]};
- const eligible=report.stationDenominator-report.coverage.networkBlocked;
- report.minimumThresholds={eligible,minimumResolvedFraction:0.5,minimumAutomaticDirectionalSuccesses:16,coverageMet:eligible>0&&2*report.coverage.resolved>=eligible,directionalMet:report.automaticDirectionalSuccesses>=16,groups:Object.fromEntries(Object.entries(groups).map(([k,pairs])=>[k,pairs.some(([a,b])=>complete(a,b))]))};
+ report.minimumThresholds=require('./fresh_routing_gate.cjs').evaluate(report);
  // Fixed historical OSM way/tile sample, not current official track-count verification.
  const fixed=[[372940394,'14_77'],[729313520,'19_72'],[224232645,'20_72'],[678892650,'20_72'],[807549767,'20_72'],[207743509,'23_79'],[207759673,'23_79'],[207590770,'24_74'],[933771131,'25_79'],[69755487,'25_81'],[610020876,'25_81'],[810060843,'25_81'],[828144785,'25_81'],[491971267,'27_81'],[492215493,'27_81'],[97246730,'9_76']];
  report.trackSamples=[];

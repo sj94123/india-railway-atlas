@@ -53,6 +53,8 @@ jobs:
         run: |
           node tests/selected_anchor.cjs
           node tests/explicit_station_routing.cjs
+          node tests/direct_station_node_fixture.cjs
+          node tests/fresh_routing_gate_test.cjs
           node tests/track_source_51.cjs
           PYTHONPATH=scripts python tests/station_association_test.py -v
       - name: Replay retained nationwide source (historical, not production)
@@ -229,8 +231,11 @@ jobs:
           python tools/stage_review_evidence.py finalize "$work/bundle" "$work/review-evidence"
       - name: Emit bounded SHA-bound review evidence without uploading
         run: python tools/ephemeral_stage_report.py "$RUNNER_TEMP/railway-candidate/review-evidence"
-      - name: Fail if required actual browser cases not established
-        run: test "$FRESH_BROWSER_STATUS" = 0
+      - name: Fail if nationwide automatic routing or required actual browser cases not established
+        run: |
+          set -euo pipefail
+          node tests/fresh_routing_gate.cjs "$RUNNER_TEMP/railway-candidate/review-evidence/fresh-snapshot-report.json"
+          test "$FRESH_BROWSER_STATUS" = 0
       - name: Emit failure-only bounded report diagnostics
         if: failure()
         run: python tools/ephemeral_stage_report.py "$RUNNER_TEMP/railway-candidate/review-evidence" --diagnostic

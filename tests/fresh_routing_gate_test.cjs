@@ -1,0 +1,12 @@
+'use strict';
+const assert=require('node:assert/strict'),{evaluate,enforce,groups}=require('./fresh_routing_gate.cjs');
+const pairs=Object.values(groups).flat().map(([a,b])=>({a,b,automatic:[{status:'ok'},{status:'ok'}]}));
+const base={stationDenominator:100,coverage:{resolved:50,unresolved:40,noClaim:10,networkBlocked:0},pairs,automaticDirectionalSuccesses:24};
+const make=fn=>{const r=JSON.parse(JSON.stringify(base));fn?.(r);r.automaticDirectionalSuccesses=r.pairs.flatMap(p=>p.automatic||[]).filter(x=>x.status==='ok').length;r.minimumThresholds=evaluate(r);return r;};
+assert(enforce(make()).coverageMet);
+assert.throws(()=>enforce(make(r=>{r.coverage.resolved--;r.coverage.unresolved++;})),/minima not met/);
+assert.throws(()=>enforce(make(r=>{for(const p of r.pairs.slice(0,5))p.automatic=[{status:'attachment-unresolved'},{status:'attachment-unresolved'}];})),/minima not met/);
+assert.throws(()=>enforce(make(r=>{const p=r.pairs.find(x=>x.a==='HWH');p.automatic=[{status:'ok'},{status:'attachment-unresolved'}];p.historicalEdgeSelection=[{status:'ok'},{status:'ok'}];})),/minima not met/);
+const duplicate=make();duplicate.pairs[0]=duplicate.pairs[1];assert.throws(()=>evaluate(duplicate),/duplicate/);
+const tampered=make();tampered.minimumThresholds.coverageMet=false;assert.throws(()=>enforce(tampered),/inconsistent/);
+console.log('Automatic nationwide threshold gate fixtures passed (not acceptance)');

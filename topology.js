@@ -181,40 +181,81 @@ function attachment(graph,s){
  const graphTagKeys='railway service gauge network operator station construction proposed disused abandoned construction:railway proposed:railway disused:railway abandoned:railway bridge tunnel layer'.split(' ');
  const explicitScope=t=>['ir','suburban'].includes(networkScope(t).scope)&&!networkScope(t).blocked;
  const directional=t=>Object.entries(t||{}).some(([k,v])=>/^(oneway(?::|$)|railway:(preferred_direction|direction)|direction$)/.test(k)&&v!==''&&v!=='no'&&v!=='both');
- function manifestAttachment(graph,s,m){
-  if(!m||(!m.stationAssociationClaims&&!m.stationRoutingIncidence))return attachment(graph,s);
-  const unresolved=()=>({status:'attachment-unresolved'});
-  if(networkScope(s.tags).blocked)return {status:'attachment-network-blocked'};
-  const claims=m.stationAssociationClaims,inc=m.stationRoutingIncidence;
+ // Shared authoritative candidate preflight; rejected claims never fall through.
+ function associationEvidence(m,s){
+  const claims=m?.stationAssociationClaims,inc=m?.stationRoutingIncidence;
   if(claims?.schemaVersion!==1||inc?.schemaVersion!==1||
      !/^[a-f0-9]{64}$/.test(claims.sourceSha256||'')||
-     claims.sourceSha256!==inc.sourceSha256||!/^[a-f0-9]{64}$/.test(inc.filteredInputSha256||'')||claims.filteredInputSha256!==inc.filteredInputSha256||
-     inc.filteredInputSha256!==m.inputEvidence?.filteredInputSha256)return unresolved();
-  const row=claims.stations?.[String(s.id)];
-  if(row?.status!=='explicit-claim-pending-incidence'||row.claims?.length!==1||
-     row.claims[0].reasons?.length||row.claims[0].stopMembers?.length!==1||
-     row.claims[0].stationMembers?.length!==1)return unresolved();
-  const claim=row.claims[0],member=claim.stationMembers[0],stop=claim.stopMembers[0];
+     claims.sourceSha256!==inc.sourceSha256||!/^[a-f0-9]{64}$/.test(inc.filteredInputSha256||'')||
+     claims.filteredInputSha256!==inc.filteredInputSha256||
+     inc.filteredInputSha256!==m.inputEvidence?.filteredInputSha256)return {kind:'invalid',reason:'binding-mismatch'};
+  const row=claims.stations?.[String(s.id)],direct=inc.directStations?.[String(s.id)];
+  if(row){
+   if(direct)return {kind:'rejected',reason:'competing-station-evidence'};
+   if(row.status!=='explicit-claim-pending-incidence'||row.claims?.length!==1||
+      row.claims[0].reasons?.length||row.claims[0].stationMembers?.length!==1)
+    return {kind:'rejected',reason:'rejected-or-multiple-claims'};
+   if(row.claims[0].stopMembers?.length!==1)return {kind:'rejected',reason:'missing-or-multiple-stops'};
+   return {kind:'explicit',row};
+  }
+  // Fixture-only until a source producer and independent raw/filtered
+  // reconciliation are implemented and reviewed. No national fallback.
+  if(direct&&m.fixture===true)return {kind:'direct',direct};
+  if(direct)return {kind:'rejected',reason:'direct-source-tier-not-integrated'};
+  return {kind:'none',reason:'missing-evidence'};
+ }
+ function manifestAttachment(graph,s,m){
+  if(!m||(!m.stationAssociationClaims&&!m.stationRoutingIncidence))return attachment(graph,s);
+  const unresolved=reason=>({status:'attachment-unresolved',reason});
+  if(networkScope(s.tags).blocked)return {status:'attachment-network-blocked',reason:'station-network-blocked'};
+  const e=associationEvidence(m,s),inc=m.stationRoutingIncidence;
+  if(!['explicit','direct'].includes(e.kind))return unresolved(e.reason);
+  const direct=e.kind==='direct';
+  let member,stop;
+  if(direct){
+   const d=e.direct,n=d.rawNode;
+   if(!n||!d.filteredNode||JSON.stringify(n)!==JSON.stringify(d.filteredNode)||
+      n.type!=='node'||s.osm_type!=='node'||String(n.id)!==String(s.id)||
+      !Number.isSafeInteger(n.version)||n.version<1||!['station','halt'].includes(n.tags?.railway)||
+      n.tags?.public_transport==='stop_position'||n.tags.railway!==s.tags?.railway||
+      d.sourceSha256!==inc.sourceSha256||d.filteredInputSha256!==inc.filteredInputSha256||
+      d.stationBinding!==stationBinding(s)||d.competingStationIdentity!==false)
+     return unresolved('direct-identity-or-source-mismatch');
+   if(!Object.entries(s.tags||{}).every(([k,v])=>n.tags[k]===v)||
+      !Array.isArray(n.location)||n.location.length!==2||!n.location.every(Number.isFinite)||
+      metres(s,{lat:n.location[1],lon:n.location[0]})>2)
+     return unresolved('direct-station-tag-or-location-mismatch');
+   if(['no','private'].includes(n.tags.access)||
+      ['tram','light_rail','monorail','funicular','subway','metro'].includes(n.tags.station)||
+      ['tram','light_rail','monorail','funicular','subway'].some(k=>n.tags[k]==='yes')||
+      (n.tags['railway:ref']&&n.tags.ref&&n.tags['railway:ref']!==n.tags.ref))
+     return unresolved('direct-conflicting-mode-access-or-code');
+   member={sourceId:String(s.id),type:'node',role:'station',tags:n.tags};
+   stop={nodeId:String(s.id),role:'stop',tags:n.tags,location:n.location};
+  }else{
+   member=e.row.claims[0].stationMembers[0];stop=e.row.claims[0].stopMembers[0];
+  }
   if(member.sourceId!==String(s.id)||member.type!==s.osm_type||
-     !['','station'].includes(member.role)||stop.role!=='stop'||
-     !explicitScope(s.tags)||!explicitScope(member.tags)||
-     networkScope(s.tags).scope!==networkScope(member.tags).scope||
-     networkScope(stop.tags).blocked||directional(stop.tags)||directional(member.tags)||directional(s.tags))return unresolved();
+     !['','station'].includes(member.role)||stop.role!=='stop')return unresolved('station-or-stop-identity-role-mismatch');
+  if(!explicitScope(s.tags)||!explicitScope(member.tags)||networkScope(s.tags).scope!==networkScope(member.tags).scope||networkScope(stop.tags).blocked)return unresolved('station-or-stop-scope-mismatch');
+  if([stop.tags,member.tags,s.tags].some(directional))return unresolved('direction-restriction');
   const id=stop.nodeId,p=graph.nodes.get(id),edges=graph.adj.get(id)||[],raw=inc.nodes?.[id];
-  if(!p||!edges.length||!Array.isArray(raw)||!raw.length||
-     !Number.isFinite(s.lat)||!Number.isFinite(s.lon)||metres(s,p)>500||
+  if(!p||!edges.length||!Array.isArray(raw)||!raw.length)return unresolved('missing-graph-or-raw-incidence');
+  if(!Number.isFinite(s.lat)||!Number.isFinite(s.lon)||metres(s,p)>(direct?2:500)||
      !Array.isArray(stop.location)||stop.location.length!==2||
-     !stop.location.every(Number.isFinite)||metres(p,{lat:stop.location[1],lon:stop.location[0]})>2)return unresolved();
+     !stop.location.every(Number.isFinite)||metres(p,{lat:stop.location[1],lon:stop.location[0]})>2)return unresolved('graph-location-mismatch');
   const scope=networkScope(s.tags).scope,sg=gauges(s.tags?.gauge);
   const grade=e=>JSON.stringify([!!positive(e.w.tags.bridge),!!positive(e.w.tags.tunnel),String(e.w.tags.layer||'0')]);
   const gauge=edges[0].gs;
-  if(gauge.length!==1||sg.length&&!sg.includes(gauge[0])||
-     !edges.every(e=>e.gs.length===1&&e.gs[0]===gauge[0]&&networkScope(e.w.tags).scope===scope&&
-       grade(e)===grade(edges[0])&&!directional(e.w.tags)))return unresolved();
+  if(gauge.length!==1||sg.length&&!sg.includes(gauge[0])||!edges.every(e=>e.gs.length===1&&e.gs[0]===gauge[0]))return unresolved('gauge-mismatch-or-unknown');
+  if(!edges.every(e=>networkScope(e.w.tags).scope===scope))return unresolved('track-scope-mismatch-or-unknown');
+  if(!edges.every(e=>grade(e)===grade(edges[0])))return unresolved('grade-conflict');
+  if(edges.some(e=>directional(e.w.tags)))return unresolved('direction-restriction');
+  if(direct&&(edges.length!==2||new Set(edges.map(e=>e.to)).size!==2||edges.some(e=>e.w.tags.service)))return unresolved('direct-junction-terminal-or-service-ambiguity');
   for(const t of [stop.tags,member.tags,s.tags]){
    const g=gauges(t?.gauge),ns=networkScope(t).scope;
    if((t?.gauge!==undefined&&!g.includes(gauge[0]))||(ns!=='unknown'&&ns!==scope)||
-      ['bridge','tunnel','layer'].some(k=>t?.[k]!==undefined&&String(t[k])!==String(edges[0].w.tags[k]??'')))return unresolved();
+      ['bridge','tunnel','layer'].some(k=>t?.[k]!==undefined&&String(t[k])!==String(edges[0].w.tags[k]??'')))return unresolved('station-or-stop-scope-gauge-grade-conflict');
   }
   // Every rail-like raw incidence must match an actual eligible graph edge,
   // including exact way/vertex/neighbor and classification. Unknown, excluded,
@@ -224,19 +265,19 @@ function attachment(graph,s){
    const t=r.tags||{};
    const railLike=!!t.railway||['construction','proposed','disused','abandoned'].some(k=>t[k+':railway']);
    if(!railLike)continue;
-   if(!eligible(t)||!explicitScope(t)||networkScope(t).scope!==scope||directional(t))return unresolved();
+   if(!eligible(t)||!explicitScope(t)||networkScope(t).scope!==scope||directional(t)||(direct&&(t.service||['no','private'].includes(t.access))))return unresolved('raw-track-policy-conflict');
    for(const [delta,neighbor] of [[-1,r.previousNode],[1,r.nextNode]]){
     if(neighbor===null)continue;
     const matches=edges.filter(e=>e.w.id===r.wayId&&
       (delta<0?e.q.nodeId===id&&e.q.vertexIndex===r.nodeIndex&&e.p.nodeId===String(neighbor):
        e.p.nodeId===id&&e.p.vertexIndex===r.nodeIndex&&e.q.nodeId===String(neighbor))&&
        graphTagKeys.every(k=>e.w.tags[k]===t[k]));
-    if(matches.length!==1||expected.has(matches[0].id))return unresolved();
+    if(matches.length!==1||expected.has(matches[0].id))return unresolved('raw-graph-incidence-mismatch');
     expected.add(matches[0].id);
    }
   }
-  if(expected.size!==edges.length||!edges.every(e=>expected.has(e.id)))return unresolved();
-  return {status:'ok',node:id,p,d:metres(s,p),sg:[gauge[0]],mode:'OSM explicit stop-area node (not official)',proofNodes:[id,...edges.map(e=>e.to)]};
+  if(expected.size!==edges.length||!edges.every(e=>expected.has(e.id)))return unresolved('raw-graph-incidence-incomplete');
+  return {status:'ok',node:id,p,d:metres(s,p),sg:[gauge[0]],mode:direct?'OSM exact station node (fixture proof; not official)':'OSM explicit stop-area node (not official)',proofNodes:[id,...edges.map(e=>e.to)]};
  }
 
 // Explicit selection is a provisional endpoint, not evidence of station ownership.
@@ -259,7 +300,7 @@ function anchorCandidates(graph,s,snapshot){
 }
 function selectedAttachment(graph,s,choice,snapshot,manifest){
  const ordinary=manifestAttachment(graph,s,manifest);
- if(ordinary.status==='attachment-conflict'||ordinary.status==='attachment-network-blocked'||ordinary.mode==='shared station node'||ordinary.mode==='OSM explicit stop-area node (not official)')return {status:'selected-anchor-invalid'};
+ if(ordinary.status==='attachment-conflict'||ordinary.status==='attachment-network-blocked'||ordinary.mode==='shared station node'||ordinary.mode==='OSM explicit stop-area node (not official)'||ordinary.mode==='OSM exact station node (fixture proof; not official)')return {status:'selected-anchor-invalid'};
  if(!choice||!snapshot||choice.snapshot!==snapshot||choice.station!==stationBinding(s))return {status:'selected-anchor-invalid'};
  const match=anchorCandidates(graph,s,snapshot).find(c=>c.selection.edgeId===choice.edgeId&&c.selection.geometry===choice.geometry&&c.selection.gauge===choice.gauge&&c.selection.t===choice.t);
  if(!match)return {status:'selected-anchor-invalid'};
@@ -280,7 +321,7 @@ async function loadAnchorChoices(manifest,a,b,fetchTile,{limit=48,active=()=>tru
    continue;
   }
   const graph=build(rows);
-  return {status:'ok',choices:[a,b].map(s=>{const ordinary=manifestAttachment(graph,s,manifest);return {status:ordinary.status,candidates:['attachment-ambiguous','attachment-unresolved'].includes(ordinary.status)?anchorCandidates(graph,s,snapshot):[]};}),loaded:loaded.size};
+  return {status:'ok',choices:[a,b].map(s=>{const ordinary=manifestAttachment(graph,s,manifest);return {status:ordinary.status,reason:ordinary.reason||null,mode:ordinary.mode||null,candidates:['attachment-ambiguous','attachment-unresolved'].includes(ordinary.status)?anchorCandidates(graph,s,snapshot):[]};}),loaded:loaded.size};
  }
  return {status:'cancelled'};
 }
@@ -542,5 +583,5 @@ async function loadSection(manifest,stations,clicked,point,fetchTile,{active=()=
    if(!await addTiles(evidence.missing.slice(i,i+8),rows,loaded,fetchTile,active))return {status:'cancelled'};
  }
 }
-return {key,unique,build,route,loadRoute,loadAnchorChoices,tilePlan,networkScope,lifecycle,section,loadSection};
+return {key,unique,build,route,loadRoute,loadAnchorChoices,tilePlan,networkScope,lifecycle,section,loadSection,associationEvidence};
 })();
