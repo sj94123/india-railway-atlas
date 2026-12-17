@@ -24,7 +24,8 @@ def source_fixture(env):
                                              "excludedCategories":{},"excludedWayIds":{}}}}
 
 
-def make_reports(root, env, source=None, route_padding="ok", verbose_success=False):
+def make_reports(root, env, source=None, route_padding="ok", verbose_success=False,
+                 reason_count=0):
     # Real oracle pair count and substantial synthetic raw tags, not real observations.
     source = source if source is not None else source_fixture(env)
     identity = {k:source[k] for k in ("candidateCommit","bindingSha256")}
@@ -66,6 +67,9 @@ def make_reports(root, env, source=None, route_padding="ok", verbose_success=Fal
             "rows": [{"id": str(i), "type": "node", "scope": "national",
                       "evidence": "none" if i < 60 else "unavailable",
                       "gaugeTagPresent": False} for i in range(64)]}
+    if reason_count:
+        route["reasons"].update({f"synthetic-reason-{i:04d}-" + "x"*32: 1
+                                 for i in range(reason_count)})
     raw_route = json.dumps(route, indent=2).encode()
     browser = {**identity,"status":"review-required-not-accepted",
                "machineReportSha256":sha(raw_route),"cases":[
@@ -194,6 +198,13 @@ class EphemeralStage(unittest.TestCase):
             self.assertIn("missing-sample", [x["status"] for x in docs[NAMES[3]]["cases"]])
             self.assertLessEqual(len(canonical(docs[NAMES[2]])), LIMIT)
 
+    def diagnostic_row(self, lines, name):
+        rows = [json.loads(x.split(" ",1)[1]) for x in lines
+                if x.startswith("EVIDENCE_DIAGNOSTIC ")]
+        matches = [x for x in rows if x["file"] == name]
+        self.assertEqual(len(matches), 1)
+        return matches[0]
+
     def test_verbose_success_report_roundtrip_and_failure_counters(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = pathlib.Path(tmp)
@@ -209,14 +220,38 @@ class EphemeralStage(unittest.TestCase):
             self.assertLessEqual(len(canonical(report)), LIMIT)
             failed = []
             diagnostic(root, ENV, failed.append)
-            row = next(json.loads(x.split(" ",1)[1]) for x in failed
-                       if x.startswith("EVIDENCE_DIAGNOSTIC ") and NAMES[2] in x)
+            # The index also contains the route filename; only its own row qualifies.
+            self.assertIn(NAMES[2], self.diagnostic_row(failed, NAMES[0])["diagnosticOnly"]["files"])
+            row = self.diagnostic_row(failed, NAMES[2])
             self.assertEqual(row["diagnosticOnly"]["reasons"], report["reasons"])
             self.assertEqual(row["diagnosticOnly"]["sourceAvailabilityCounts"],
                              report["sourceAvailabilitySample"]["counts"])
             self.assertTrue(all(len(x) < 17000 for x in failed))
             with self.assertRaises(ValueError):
                 reconstruct(failed, ENV["GITHUB_SHA"], 123, 1)
+
+    def test_verbose_failure_counters_cap_omission_preserves_base(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            make_reports(root, ENV, verbose_success=True, reason_count=1024)
+            report = json.loads((root/NAMES[2]).read_bytes())
+            self.assertGreater(len(canonical(report["reasons"])), 16*1024)
+            lines = []
+            diagnostic(root, ENV, lines.append)
+            row = self.diagnostic_row(lines, NAMES[2])
+            self.assertEqual(row["rawSha256"], sha((root/NAMES[2]).read_bytes()))
+            base = row["diagnosticOnly"]
+            self.assertEqual(base["countersOmitted"], "bounded diagnostic size exceeded")
+            self.assertNotIn("reasons", base)
+            self.assertNotIn("sourceAvailabilityCounts", base)
+            for key in ("coverage", "minimumThresholds", "automaticDirectionalSuccesses",
+                        "historicalSelectedDirectionalSuccesses"):
+                self.assertEqual(base[key], report[key])
+            self.assertEqual(len(base["pairStatuses"]), len(report["pairs"]))
+            self.assertEqual(len(base["trackStatuses"]), len(report["trackSamples"]))
+            self.assertTrue(all(len(x) < 17000 for x in lines))
+            with self.assertRaises(ValueError):
+                reconstruct(lines, ENV["GITHUB_SHA"], 123, 1)
 
     def test_no_upload_workflow_and_exact_branch(self):
         workflow = (ROOT/".github/workflows/browser.yml").read_text()
