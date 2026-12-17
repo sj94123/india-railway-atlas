@@ -529,6 +529,7 @@ jobs:
           persist-credentials: false
           path: candidate
       - name: Exact candidate and pinned browser tooling
+        id: audit_tooling
         working-directory: candidate
         run: |
           set -euo pipefail
@@ -537,10 +538,11 @@ jobs:
           npx playwright install --with-deps chromium
           ln -s "$PWD/node_modules" ../audit/node_modules
           node --check ../audit/tests/deployed_ui_audit_85.cjs
-      - name: Bounded hosted byte identity replay and one live Street viewport
+      - name: Bounded hosted byte identity replay (intercepted Street only)
         working-directory: audit
         run: node tests/deployed_ui_audit_85.cjs ../candidate
       - name: Unchanged local selection and topology regression suite (separate scope)
+        if: ${{ !cancelled() && steps.audit_tooling.outcome == 'success' }}
         working-directory: candidate
         env:
           ATLAS_URL: http://127.0.0.1:8080/
