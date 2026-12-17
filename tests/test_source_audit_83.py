@@ -1,6 +1,6 @@
 import unittest
 from source_audit_83 import (ordered_chain, exact_stop_keys, summary_bytes, checksum_record,
-                             TARGETS, CONTROLS)
+                             TARGETS, CONTROLS, PAIR_KEYS, PIN_NAME)
 
 def way(i, ns, **tags):
     return {'type':'w','id':i,'version':1,'nodes':ns,
@@ -19,10 +19,14 @@ class Tests(unittest.TestCase):
             r=self.run_chain([way(10,[1,2,3]),way(11,b)])
             self.assertEqual(r['status'],'positive-physical-observation')
             self.assertEqual(r['ways'][1]['nodes'],[3,4])
+            self.assertEqual(r['endRawOffset'],b.index(4))
+            self.assertEqual(r['endOrientedOffset'],1)
+            self.assertIsNone(r['ways'][1]['rawGauge'])
+            self.assertIn('gauge-missing-not-verified',r['ways'][1]['policyAssumptions'])
     def test_missing_disconnected_branch(self):
         self.assertEqual(self.run_chain([way(10,[1,2,3])])['reason'],'missing-way')
         self.assertEqual(self.run_chain([way(10,[1,2]),way(11,[3,4])])['status'],'negative')
-        self.assertEqual(self.run_chain([way(10,[1,2,3]),way(11,[2,4])])['status'],'negative')
+        self.assertEqual(self.run_chain([way(10,[1,2,3]),way(11,[2,4])])['reason'],'unsupported-partial-way-or-direction-incidence')
         self.assertEqual(self.run_chain([way(10,[1,2,3]),way(11,[3,4])],existing={1,2,4})['reason'],'missing-node')
     def test_mode_restriction_direction(self):
         for tags in ({'railway':'subway'},{'access':'private'},{'service':'yard'},
@@ -32,6 +36,16 @@ class Tests(unittest.TestCase):
         self.assertNotEqual(self.run_chain([way(10,[1,2,3]),way(11,[3,4])],
                                           [member(10,'backward'),member(11)])['status'],
                             'positive-physical-observation')
+    def test_repeat_grade_and_schema(self):
+        ws={'w10':way(10,[1,2,3]),'w11':way(11,[3,2,4])}
+        self.assertEqual(ordered_chain([member(10),member(10)],ws,{1,2,3,4},1,4)['reason'],'repeated-route-way')
+        self.assertEqual(self.run_chain(list(ws.values()))['reason'],'repeated-node-across-ways')
+        ws['w11']=way(11,[3,4],bridge='yes')
+        self.assertEqual(self.run_chain(list(ws.values()))['reason'],'shared-node-grade-conflict-or-transition')
+        ws['w11']=way(11,[3,4])
+        self.assertEqual(ordered_chain([member(10),member(11)],ws,{1,2,3,4},1,4,restriction_nodes={3})['reason'],'restriction-context-requires-review')
+        route={'version':1,'tags':{'type':'route','route':'train','public_transport:version':'2'}}
+        self.assertEqual(ordered_chain([member(10,'forward'),member(11)],ws,{1,2,3,4},1,4,route=route)['reason'],'ptv2-track-role-conflict')
     def test_typed_identity_and_mode_conflict(self):
         a={'members':[member(1,'','n'),member(2,'stop','n'),member(3,'stop','n'),member(4,'stop','n')]}
         nodes={'n2':{'tags':{'public_transport':'stop_position','train':'yes'}},
@@ -43,7 +57,16 @@ class Tests(unittest.TestCase):
         self.assertEqual(len(CONTROLS),3)
     def test_summary_missing_oversize_and_checksum(self):
         with self.assertRaises(ValueError): summary_bytes({})
-        report=dict(schema='fresh-source-evidence-v1',source={'a':1},targets={'a':1},pairs={'a':1},scanPasses=[1])
+        rows=lambda keys:{k:{'status':'unknown'} for k in keys}
+        report=dict(schema='fresh-source-evidence-v1',
+                    source=dict(name=PIN_NAME,providerMd5='a'*32,computedMd5='a'*32,
+                                sha256='b'*64,bytes=42,headerTimestamp='fixture',
+                                headerGenerator='fixture',retrievedAt='fixture'),
+                    targets=rows(TARGETS),controls=rows(CONTROLS),pairs=rows(PAIR_KEYS),scanPasses=[1])
+        missing=next(iter(report['pairs']))
+        del report['pairs'][missing]
+        with self.assertRaises(ValueError): summary_bytes(report)
+        report['pairs'][missing]={'status':'unknown'}
         self.assertIn(b'SHA256',summary_bytes(report))
         report['oversize']='x'*(768*1024)
         with self.assertRaises(ValueError): summary_bytes(report)

@@ -4,7 +4,7 @@ Exact typed relations and physical incidence are observations, never attachments
 import hashlib
 import json
 import re
-from itertools import combinations
+from itertools import permutations
 
 TARGETS = dict(INDB='n560706957', DWX='n664210317', RTM='n747164567',
                NAD='w1363299986', NDLS='n6131069513', BMT='n343641073')
@@ -18,6 +18,8 @@ BASELINE = {'route': 'r11137260', 'routeVersion':72, 'routeMembers':641,
             'sourceTimestamp':'2026-12-13T21:20:59Z',
             'sourceSha256':'837238b8e182afb83821a2b4970079bd1504f887db7596455c2af00aa8e942e0'}
 SUMMARY_CAP = 768 * 1024
+PAIR_KEYS = {a+'>'+b for a,b in permutations(TARGETS,2)}
+PIN_NAME = 'india-261215.osm.pbf'
 STOPS = {'stop','stop_entry_only','stop_exit_only'}
 OPERATORS = {'Indian Railways','Western Railway','Northern Railway','South Central Railway',
              'Central Railway','East Central Railway','Eastern Railway','North Western Railway',
@@ -48,7 +50,9 @@ def allowed_way(row):
             and t.get('access','yes') in ('yes','public')
             and t.get('gauge','1676')=='1676'
             and t.get('operator','') in (OPERATORS | {''})
-            and t.get('railway:traffic_mode','') not in ('freight','industrial'))
+            and t.get('railway:traffic_mode','') not in ('freight','industrial')
+            and not any(k in t and t[k] not in ('yes','public')
+                        for k in ('train','rail','railway:access','passenger')))
 
 def orientations(member, way):
     """Whole way traversal only; never infer reverse if role/direction conflicts."""
@@ -69,7 +73,7 @@ def orientations(member, way):
         result.append((list(reversed(n)),-1))
     return result
 
-def ordered_chain(members,ways,existing,first,last):
+def ordered_chain(members,ways,existing,first,last,route=None,restriction_nodes=None):
     """Return one unique ordered whole-way orientation and exact stop offsets.
     Shared endpoints only; interior crossing, repeats and ties do not pass.
     Even a positive does not establish dispatch restrictions or official ownership.
@@ -78,6 +82,14 @@ def ordered_chain(members,ways,existing,first,last):
         return {'status':'unknown','reason':'empty/oversize/same-stop'}
     if any(typed(m) not in ways for m in members):
         return {'status':'unknown','reason':'missing-way'}
+    ids=[typed(m) for m in members]
+    if len(set(ids))!=len(ids):
+        return {'status':'unknown','reason':'repeated-route-way'}
+    route_tags=(route or {}).get('tags',{})
+    if route is not None and (route_tags.get('type')!='route' or route_tags.get('route')!='train'):
+        return {'status':'unknown','reason':'route-mode-or-type-conflict'}
+    if route_tags.get('public_transport:version')=='2' and any(m['role']!='' for m in members):
+        return {'status':'unknown','reason':'ptv2-track-role-conflict'}
     # Each path is a bounded list of oriented way refs, not a new graph edge.
     paths=[[]]
     for member in members:
@@ -95,6 +107,9 @@ def ordered_chain(members,ways,existing,first,last):
                     if len(new)>32:
                         return {'status':'unknown','reason':'orientation-cap/ambiguity'}
         if not new:
+            shared=any(set(path[-1][0]) & set(w['nodes']) for path in paths if path)
+            if shared:
+                return {'status':'unknown','reason':'unsupported-partial-way-or-direction-incidence'}
             return {'status':'negative','reason':'disconnected-ordered-way-endpoints'}
         paths=new
     valid=[]
@@ -112,9 +127,31 @@ def ordered_chain(members,ways,existing,first,last):
         return {'status':'unknown','reason':'missing-stop-incidence-or-tied-orientation',
                 'orientationCount':len(valid)}
     path,a,b=valid[0]
-    return {'status':'positive-physical-observation','startOffset':a,'endOffset':b,
+    flat=list(path[0][0])
+    for nodes,sign in path[1:]:
+        flat.extend(nodes[1:])
+    if len(set(flat))!=len(flat):
+        return {'status':'unknown','reason':'repeated-node-across-ways'}
+    for i in range(1,len(path)):
+        left=ways[ids[i-1]]['tags']; right=ways[ids[i]]['tags']
+        if any(left.get(k)!=right.get(k) for k in ('layer','bridge','tunnel','level')):
+            return {'status':'unknown','reason':'shared-node-grade-conflict-or-transition'}
+    if restriction_nodes is not None and set(flat) & set(restriction_nodes):
+        return {'status':'unknown','reason':'restriction-context-requires-review'}
+    return {'status':'positive-physical-observation',
+            'startOrientedOffset':a,'endOrientedOffset':b,
+            'startRawOffset':a if path[0][1]==1 else len(path[0][0])-1-a,
+            'endRawOffset':b if path[-1][1]==1 else len(path[-1][0])-1-b,
+            'routeEvidence':{'version':(route or {}).get('version'),
+                             'type':route_tags.get('type'),'mode':route_tags.get('route'),
+                             'schema':route_tags.get('public_transport:version')},
+            'restrictionStatus':'not-evaluated' if restriction_nodes is None else 'no-supplied-node-conflict',
             'ways':[{'id':typed(m),'role':m['role'],'direction':p[1],
-                     'version':ways[typed(m)]['version'],'nodes':p[0]}
+                     'version':ways[typed(m)]['version'],'nodes':p[0],
+                     'rawGauge':ways[typed(m)]['tags'].get('gauge'),
+                     'rawAccess':ways[typed(m)]['tags'].get('access'),
+                     'policyAssumptions':[k+'-missing-not-verified' for k in ('gauge','access')
+                                          if k not in ways[typed(m)]['tags']]}
                     for m,p in zip(members,path)]}
 
 def exact_stop_keys(area, station, nodes):
@@ -136,9 +173,22 @@ def exact_stop_keys(area, station, nodes):
 def summary_bytes(report):
     payload=json.dumps(report,sort_keys=True,separators=(',',':'),allow_nan=False)
     # Prevent missing evidence from masquerading as a passed diagnostic.
-    need(report.get('schema')=='fresh-source-evidence-v1' and report.get('source')
-         and report.get('targets') and report.get('pairs') and report.get('scanPasses'),
-         'missing evidence fields')
+    need(report.get('schema')=='fresh-source-evidence-v1', 'invalid report schema')
+    for key,expected in (('targets',set(TARGETS)),('controls',set(CONTROLS)),('pairs',PAIR_KEYS)):
+        rows=report.get(key)
+        need(isinstance(rows,dict) and set(rows)==expected, 'incomplete '+key+' keyset')
+        need(all(isinstance(row,dict) and row.get('status') in
+                 ('positive-physical-observation','negative','unknown') for row in rows.values()),
+             'missing explicit status in '+key)
+    source=report.get('source',{})
+    need(source.get('name')==PIN_NAME and
+         re.fullmatch(r'[0-9a-f]{32}',source.get('providerMd5','')) and
+         source.get('computedMd5')==source.get('providerMd5') and
+         re.fullmatch(r'[0-9a-f]{64}',source.get('sha256','')) and
+         type(source.get('bytes')) is int and 0<source['bytes']<=2**31 and
+         source.get('headerTimestamp') and source.get('headerGenerator') and
+         source.get('retrievedAt') and report.get('scanPasses'),
+         'missing or inconsistent provenance')
     raw=('## Fresh source diagnostic (not routing acceptance)\n\n'+
          'SHA256 of JSON: '+hashlib.sha256(payload.encode()).hexdigest()+
          '\n\n'+'~~~json\n'+payload+'\n~~~\n').encode()
