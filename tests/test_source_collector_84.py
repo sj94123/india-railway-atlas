@@ -109,4 +109,44 @@ class Collector(unittest.TestCase):
         for key in ('w87','r88','w22'):
             self.assertIn(key,x['missingReferences'])
 
+    def test_missing_expected_reread(self):
+        rows=self.rows()
+        passes=0
+        def scan(k):
+            nonlocal passes
+            if k=='n':
+                passes+=1
+            for row in rows[k]:
+                if k=='n' and passes==2 and row['id']==11:
+                    continue
+                yield row
+        with self.assertRaisesRegex(ValueError,'missing expected cross-pass'):
+            collect(scan)
+
+    def test_identity_and_additional_mode_conflicts(self):
+        for tags in ({'railway:ref':'WRONG'}, {'name:en':'Different Station'},
+                     {'tram':'yes'}, {'station':'monorail'}, {'funicular':'yes'}):
+            with self.subTest(tags=tags):
+                rows=self.rows()
+                rows['n'][0]['tags'].update(tags)
+                x=collect(lambda k:iter(rows[k]))
+                self.assertEqual(x['candidateStationStops']['RTM'],['n11'])
+                self.assertEqual(x['stationStops']['RTM'],[])
+        rows=self.rows()
+        rows['n'][0]['tags'].update({'name:en':'Ratlam Junction','railway:ref':'RTM'})
+        self.assertEqual(collect(lambda k:iter(rows[k]))['stationStops']['RTM'],['n11'])
+        rows['n'][1]['tags']['tram']='yes'
+        self.assertEqual(collect(lambda k:iter(rows[k]))['stationStops']['RTM'],[])
+
+    def test_aggregate_caps(self):
+        for cap in ('MAX_TOTAL_ROWS','MAX_TOTAL_MEMBERS','MAX_TOTAL_BYTES'):
+            with self.subTest(cap=cap), patch('source_collector_84.'+cap,1):
+                rows=self.rows()
+                with self.assertRaisesRegex(ValueError,'aggregate'):
+                    collect(lambda k:iter(rows[k]))
+        x=collect(lambda k:iter(self.rows()[k]))
+        self.assertEqual(x['retainedBudget']['rows'],
+                         sum(len(x[k]) for k in ('areas','routes','ways','nodes','restrictions')))
+        self.assertGreater(x['retainedBudget']['bytes'],0)
+
 if __name__=='__main__': unittest.main()
