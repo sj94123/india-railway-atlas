@@ -34,10 +34,18 @@ const parallel={id:12,run:0,tags:{...tags},geometry:w.geometry.map((p,i)=>({...p
 assert.equal(run(m,[w,parallel]).status,'ok','independent parallel track does not replace exact typed node');
 assert.equal(run(m,[parallel]).status,'attachment-unresolved','no nearest-only projection');
 async function main(){
- const fetch=async()=>[w];
+ const {associationCoverage}=require('./association_coverage.cjs');
+ let loads=0;const fetch=async()=>{loads++;return [w];};
  const x=await T.loadAnchorChoices(m,a,a,fetch);assert.equal(x.status,'ok');assert.equal(x.choices[0].status,'ok');
  assert.equal((await T.loadRoute(m,a,b,fetch)).status,'ok');
+ const report=await associationCoverage(T,m,[a,b],fetch);
+ assert.equal(report.coverage.resolved,2);assert.equal(report.reasons['tier:direct'],2);assert.equal(report.coverage.noClaim,0);
  const n=copy(m);delete n.stationRoutingIncidence.directStations[2];
  const y=await T.loadAnchorChoices(n,a,a,fetch);assert.equal(y.choices[0].reason,'missing-evidence');
+ loads=0;const missing=await associationCoverage(T,n,[a],fetch);assert.equal(missing.coverage.noClaim,1);assert.equal(loads,0);
+ const rejected=copy(m);rejected.stationAssociationClaims.stations[2]={status:'unresolved'};
+ const rejectReport=await associationCoverage(T,rejected,[a],fetch);assert.equal(rejectReport.coverage.unresolved,1);assert.equal(loads,0);
+ const wrong=copy(m);wrong.stationRoutingIncidence.nodes[2][0].nextNode=99;
+ const wrongReport=await associationCoverage(T,wrong,[a],fetch);assert.equal(wrongReport.reasons['first:raw-graph-incidence-mismatch'],1);assert.equal(wrongReport.coverage.unresolved,1);
 }
 main().then(()=>console.log('Exact typed node review prototype fixtures passed; no real-world evidence')).catch(e=>{console.error(e);process.exitCode=1;});

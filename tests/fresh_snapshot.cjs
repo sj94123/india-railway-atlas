@@ -31,18 +31,7 @@ async function main(){
   .sort((a,b)=>a.rank.localeCompare(b.rank)).slice(0,64);
  report.sourceAvailabilitySample={selection:'lowest SHA256 of versioned station ID among eligible retained stations; descriptive only',counts:{},rows:sample.map(({s})=>({id:String(s.id),type:s.osm_type||null,scope:T.networkScope(s.tags).scope,evidence:T.associationEvidence(m,s).kind,gaugeTagPresent:typeof s.tags?.gauge==='string'}))};
  for(const s of report.sourceAvailabilitySample.rows)bump(report.sourceAvailabilitySample.counts,s.evidence);
- for(const s of stations){
-  if(T.networkScope(s.tags).blocked){report.coverage.networkBlocked++;bump(report.reasons,'network-blocked');continue;}
-  const evidence=T.associationEvidence(m,s),row=claims.stations[String(s.id)];
-  if(evidence.kind==='none'){report.coverage.noClaim++;bump(report.reasons,'no-retained-explicit-claim');continue;}
-  if(!['explicit','direct'].includes(evidence.kind)){
-   report.coverage.unresolved++;bump(report.reasons,'rejected-claim');bump(report.reasons,'first:'+evidence.reason);
-   for(const reason of row?.reasons||[])bump(report.reasons,'claim:'+reason);continue;
-  }
-  const x=await T.loadAnchorChoices(m,s,s,tile),choice=x.choices?.[0];
-  if(x.status==='ok'&&choice?.status==='ok'){report.coverage.resolved++;bump(report.reasons,'graph-backed-osm-not-official');bump(report.reasons,'tier:'+evidence.kind);}
-  else{report.coverage.unresolved++;bump(report.reasons,'pending:'+(choice?.status||x.status));bump(report.reasons,'first:'+(choice?.reason||x.status));}
- }
+ Object.assign(report,await require('./association_coverage.cjs').associationCoverage(T,m,stations,tile));
  assert.equal(Object.values(report.coverage).reduce((a,b)=>a+b,0),stations.length);
  function summary(x){
   assert(typeof x.status==='string');

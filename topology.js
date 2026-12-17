@@ -196,11 +196,11 @@ function attachment(graph,s){
       row.claims[0].reasons?.length||row.claims[0].stationMembers?.length!==1)
     return {kind:'rejected',reason:'rejected-or-multiple-claims'};
    if(row.claims[0].stopMembers?.length!==1)return {kind:'rejected',reason:'missing-or-multiple-stops'};
-   return {kind:'explicit',row};
+   return {kind:'explicit',ready:true,row};
   }
   // Fixture-only until a source producer and independent raw/filtered
   // reconciliation are implemented and reviewed. No national fallback.
-  if(direct&&m.fixture===true)return {kind:'direct',direct};
+  if(direct&&m.fixture===true)return {kind:'direct',ready:true,direct};
   if(direct)return {kind:'rejected',reason:'direct-source-tier-not-integrated'};
   return {kind:'none',reason:'missing-evidence'};
  }
@@ -209,7 +209,7 @@ function attachment(graph,s){
   const unresolved=reason=>({status:'attachment-unresolved',reason});
   if(networkScope(s.tags).blocked)return {status:'attachment-network-blocked',reason:'station-network-blocked'};
   const e=associationEvidence(m,s),inc=m.stationRoutingIncidence;
-  if(!['explicit','direct'].includes(e.kind))return unresolved(e.reason);
+  if(e.ready!==true)return unresolved(e.reason);
   const direct=e.kind==='direct';
   let member,stop;
   if(direct){
