@@ -231,6 +231,9 @@ jobs:
         run: python tools/ephemeral_stage_report.py "$RUNNER_TEMP/railway-candidate/review-evidence"
       - name: Fail if required actual browser cases not established
         run: test "$FRESH_BROWSER_STATUS" = 0
+      - name: Emit failure-only bounded report diagnostics
+        if: failure()
+        run: python tools/ephemeral_stage_report.py "$RUNNER_TEMP/railway-candidate/review-evidence" --diagnostic
       - name: Report bounded failure evidence and remove raw download
         if: always()
         run: |

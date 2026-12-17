@@ -273,6 +273,19 @@ class StagingIntegration(unittest.TestCase):
             self.assertEqual(review["bindingSha256"], reviewed)
             self.assertEqual(review["metrics"], validation)
             self.assertEqual(review["filteredInputSha256"], manifest["inputEvidence"]["filteredInputSha256"])
+            # Real independently validated tiny-PBF source metrics and
+            # representative synthetic route/UI reports traverse the exact log transport.
+            from test_ephemeral_stage import ENV, make_reports
+            from ephemeral_stage_report import emit, reconstruct, NAMES
+            evidence = tmp/"ephemeral-fixture-evidence"; evidence.mkdir()
+            env = {**ENV, "GITHUB_SHA":revision}
+            make_reports(evidence, env, source=review)
+            log = []
+            emit(evidence, env, log.append)
+            decoded = reconstruct(log, revision, 123, 1)
+            self.assertEqual(decoded[NAMES[1]], review)
+            self.assertEqual(decoded[NAMES[2]], json.loads((evidence/NAMES[2]).read_bytes()))
+            self.assertEqual(decoded[NAMES[3]], json.loads((evidence/NAMES[3]).read_bytes()))
             with self.assertRaises(ValueError):
                 source_review(bundle, source, tmp/"wrong-source-review.json", revision, fixture=True)
             with self.assertRaises(ValueError):
@@ -320,10 +333,14 @@ class StagingIntegration(unittest.TestCase):
             browser=(root/".github/workflows/browser.yml").read_text()
             stage=browser.split("\n  stage:\n",1)[1]
             self.assertIn("github.event_name == 'workflow_dispatch'",stage)
-            self.assertIn("inputs.mode == 'stage'",stage)
-            self.assertIn("github.ref == 'refs/heads/dev-fresh-stage-86'",stage)
+            self.assertIn("inputs.mode == 'ephemeral'",stage)
+            self.assertIn("inputs.ephemeral_review_confirmed == true",stage)
+            self.assertIn("inputs.free_storage_confirmed == false",stage)
+            self.assertNotIn("actions/upload-artifact",stage)
+            self.assertNotIn("actions/cache",stage)
+            self.assertIn("github.ref == 'refs/heads/dev-fresh-ephemeral-87'",stage)
             self.assertNotIn("refs/heads/p1-topology-contract",stage)
-            self.assertIn('.head_branch == "dev-fresh-stage-86"',stage)
+            self.assertIn('.head_branch == "dev-fresh-ephemeral-87"',stage)
             self.assertIn('test "$CANDIDATE_SHA" = "$GITHUB_SHA"',stage)
             self.assertIn('.head_sha == $sha',stage)
             self.assertIn("contents: read",browser)
