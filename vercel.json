@@ -4,7 +4,8 @@
       "dev-p0-fixture-only": false,
       "dev-p0-integrated": false,
       "dev-preview-audit-81": false,
-      "dev-source-audit-83": false
+      "dev-source-audit-83": false,
+      "dev-source-collector-84": false
     }
   }
 }
