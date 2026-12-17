@@ -43,7 +43,7 @@ async function attribution(p) {
     await base.selectOption('osm');
     await p.waitForFunction(()=>background===osm&&map.hasLayer(osm)&&!osm.isLoading()&&Object.keys(osm._tiles).length>0);
     assert.ok(requests.length>0,'Street opt-in must request intercepted tiles');
-    assert.ok(requests.every(u=>u.hostname==='tile.openstreetmap.org'&&/^\\/\\d+\\/\\d+\\/\\d+\\.png$/.test(u.pathname)));
+    assert.ok(requests.every(u=>{const [empty,z,x,y,...extra]=u.pathname.split('/');return u.hostname==='tile.openstreetmap.org'&&empty===''&&extra.length===0&&/^[0-9]+$/.test(z)&&/^[0-9]+$/.test(x)&&/^[0-9]+[.]png$/.test(y);}));
     if(mobile)await toggle.tap();
     await attribution(p);
     if(mobile)await toggle.tap();
