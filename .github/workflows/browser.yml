@@ -20,17 +20,21 @@ on:
     inputs:
       mode:
         type: choice
-        options: [test, stage]
+        options: [test, ephemeral]
         default: test
       source_name:
-        description: 'Exact dated Geofabrik India PBF filename (stage only)'
+        description: 'Exact dated Geofabrik India PBF filename (ephemeral only)'
         type: string
       free_storage_confirmed:
-        description: 'Owner verified existing free artifact/Packages headroom of at least 200 MiB; no paid usage'
+        description: 'Must remain false: this branch cannot upload artifacts or caches'
+        type: boolean
+        default: false
+      ephemeral_review_confirmed:
+        description: 'Lead separately approved log-only validation; no recoverable bundle'
         type: boolean
         default: false
       candidate_sha:
-        description: 'Exact reviewed candidate commit (stage only)'
+        description: 'Exact reviewed candidate commit (ephemeral only)'
         type: string
 permissions:
   contents: read
@@ -83,6 +87,7 @@ jobs:
           python tests/test_pinned_stage_download.py -v
           python tests/test_stage_resources.py -v
           python tests/test_stage_candidate.py -v
+          python tests/test_ephemeral_stage.py -v
           node --check tests/fresh_snapshot.cjs
           node --check tests/fresh_snapshot_browser.cjs
           python tools/railway_coverage.py --baseline data
@@ -102,11 +107,15 @@ jobs:
           node tests/fresh_snapshot_browser_fixture.cjs
 
   stage:
-    # Manual, exact candidate branch only. Never PR/push/schedule or main.
-    if: github.event.repository.private == false && github.event_name == 'workflow_dispatch' && inputs.mode == 'stage' && github.ref == 'refs/heads/dev-fresh-stage-86'
+    # Manual, separately approved, log-only. No artifact/cache or deployable bundle.
+    if: github.event.repository.private == false && github.event_name == 'workflow_dispatch' && inputs.mode == 'ephemeral' && github.ref == 'refs/heads/dev-fresh-ephemeral-87' && inputs.ephemeral_review_confirmed == true && inputs.free_storage_confirmed == false
     runs-on: ubuntu-24.04
     # #72 sustained ~0.505 MB/s; keep ~45 minutes for generation and review.
     timeout-minutes: 120
+    env:
+      STAGE_HANDOFF_MODE: ephemeral
+      EPHEMERAL_REVIEW_CONFIRMED: ${{ inputs.ephemeral_review_confirmed }}
+      FREE_STORAGE_CONFIRMED: ${{ inputs.free_storage_confirmed }}
     concurrency:
       group: railway-candidate-staging
       cancel-in-progress: false
@@ -121,6 +130,9 @@ jobs:
           SOURCE_NAME: ${{ inputs.source_name }}
         run: |
           set -euo pipefail
+          test "$GITHUB_RUN_ATTEMPT" = 1
+          test "$EPHEMERAL_REVIEW_CONFIRMED" = true
+          test "$FREE_STORAGE_CONFIRMED" = false
           test "$CANDIDATE_SHA" = "$(git rev-parse HEAD)"
           test "$CANDIDATE_SHA" = "$GITHUB_SHA"
           test "$SOURCE_NAME" = india-261215.osm.pbf
@@ -130,7 +142,7 @@ jobs:
           set -euo pipefail
           runs=$(curl --fail --silent --show-error --proto '=https' "https://api.github.com/repos/$GITHUB_REPOSITORY/actions/workflows/browser.yml/runs?head_sha=$GITHUB_SHA&event=workflow_dispatch&status=success&per_page=100")
           found=false
-          for id in $(jq -r --arg sha "$GITHUB_SHA" '.workflow_runs[] | select(.head_sha == $sha and .head_branch == "dev-fresh-stage-86") | .id' <<< "$runs"); do
+          for id in $(jq -r --arg sha "$GITHUB_SHA" '.workflow_runs[] | select(.head_sha == $sha and .head_branch == "dev-fresh-ephemeral-87" and .run_attempt == 1) | .id' <<< "$runs"); do
             [[ "$id" != "$GITHUB_RUN_ID" ]] || continue
             jobs=$(curl --fail --silent --show-error --proto '=https' "https://api.github.com/repos/$GITHUB_REPOSITORY/actions/runs/$id/jobs")
             if jq -e '.jobs | any(.name == "browser" and .conclusion == "success")' <<< "$jobs" >/dev/null; then
@@ -148,7 +160,7 @@ jobs:
           npm install --no-save playwright@1.56.1
           npx playwright install --with-deps chromium
           node -e 'const {chromium}=require("playwright"); (async()=>{const b=await chromium.launch({headless:true}); await b.close()})().catch(e=>{console.error(e);process.exit(1)})'
-      - name: Fail closed on unconfirmed storage or inadequate runner capacity
+      - name: Fail closed on unconfirmed storage-free review or inadequate runner capacity
         env:
           FREE_STORAGE_CONFIRMED: ${{ inputs.free_storage_confirmed }}
         run: |
@@ -195,7 +207,7 @@ jobs:
           set -euo pipefail
           bundle="$RUNNER_TEMP/railway-candidate/bundle"
           evidence="$RUNNER_TEMP/railway-candidate/review-evidence"
-          node tests/fresh_snapshot.cjs "$bundle" 2> >(tee "$RUNNER_TEMP/fresh-route-error.log" >&2) | tee "$evidence/fresh-snapshot-report.json"
+          node tests/fresh_snapshot.cjs "$bundle" 2> "$RUNNER_TEMP/fresh-route-error.log" > "$evidence/fresh-snapshot-report.json"
           sha256sum "$evidence/fresh-snapshot-report.json"
           # Ephemeral isolated runner only; preserve checkout's original data.
           mv data "$RUNNER_TEMP/legacy-data"
@@ -204,32 +216,19 @@ jobs:
           server=$!
           trap 'kill "$server" || true; unlink data; mv "$RUNNER_TEMP/legacy-data" data' EXIT
           curl --retry 10 --retry-connrefused --retry-delay 1 --fail --silent http://127.0.0.1:8080/ -o /dev/null
-          # Preserve failed/missing case evidence; fail explicitly after bounded upload.
+          # Preserve failed/missing case evidence; fail explicitly after bounded log report.
           browser_status=0
           ATLAS_URL=http://127.0.0.1:8080/ FRESH_REPORT="$evidence/fresh-snapshot-report.json" node tests/fresh_snapshot_browser.cjs > "$evidence/fresh-browser-report.json" || browser_status=$?
-          cat "$evidence/fresh-browser-report.json"
           echo "FRESH_BROWSER_STATUS=$browser_status" >> "$GITHUB_ENV"
-      - name: Bind evidence and check combined free-storage cap
+      - name: Bind evidence and check unchanged combined local bundle cap
         env:
           FREE_STORAGE_CONFIRMED: ${{ inputs.free_storage_confirmed }}
         run: |
           set -euo pipefail
           work="$RUNNER_TEMP/railway-candidate"
           python tools/stage_review_evidence.py finalize "$work/bundle" "$work/review-evidence"
-      - uses: actions/upload-artifact@v4
-        if: success() && inputs.free_storage_confirmed == true
-        with:
-          name: railway-v2-staged-not-accepted
-          path: ${{ runner.temp }}/railway-candidate/bundle/
-          retention-days: 1
-          if-no-files-found: error
-      - uses: actions/upload-artifact@v4
-        if: success() && inputs.free_storage_confirmed == true
-        with:
-          name: railway-v2-compact-review-evidence
-          path: ${{ runner.temp }}/railway-candidate/review-evidence/
-          retention-days: 1
-          if-no-files-found: error
+      - name: Emit bounded SHA-bound review evidence without uploading
+        run: python tools/ephemeral_stage_report.py "$RUNNER_TEMP/railway-candidate/review-evidence"
       - name: Fail if required actual browser cases not established
         run: test "$FRESH_BROWSER_STATUS" = 0
       - name: Report bounded failure evidence and remove raw download
@@ -245,4 +244,5 @@ jobs:
             fi
           done
           rm -f -- "$RUNNER_TEMP/india-261215.osm.pbf" "$RUNNER_TEMP/india-261215.osm.pbf.part" "$RUNNER_TEMP/provider.md5" "$RUNNER_TEMP/provider.md5.part"
+          echo "Ephemeral validation only: no deployable bundle retained or uploaded."
           df -h "$RUNNER_TEMP"

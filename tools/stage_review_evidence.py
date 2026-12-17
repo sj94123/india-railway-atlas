@@ -5,7 +5,7 @@ import os
 from pathlib import Path
 from stage_candidate import PINNED_BASELINE, ROOT, digest, read, require, verify_bundle, write
 from topology_snapshot import validate
-from stage_resources import BUNDLE_CAP, bundle_bytes, confirmed
+from stage_resources import BUNDLE_CAP, bundle_bytes, authorize_validation
 
 def source_review(bundle, filtered, out, revision, *, fixture=False):
     binding_sha = digest(bundle / "candidate-binding.json")
@@ -31,7 +31,7 @@ def source_review(bundle, filtered, out, revision, *, fixture=False):
                 "metrics": metrics, "fixture": fixture})
 
 def finalize(bundle, evidence):
-    confirmed(os.environ.get("FREE_STORAGE_CONFIRMED"))
+    authorize_validation(os.environ)
     names = {"source-review.json", "fresh-snapshot-report.json", "fresh-browser-report.json"}
     require(set(p.name for p in evidence.iterdir()) == names, "unexpected evidence files")
     files = {}

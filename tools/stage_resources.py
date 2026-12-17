@@ -18,6 +18,18 @@ def confirmed(value):
     require(value == "true", "existing free artifact/Packages headroom not confirmed")
 
 
+def authorize_validation(env):
+    mode = env.get("STAGE_HANDOFF_MODE", "artifact")
+    if mode == "artifact":
+        confirmed(env.get("FREE_STORAGE_CONFIRMED"))
+    elif mode == "ephemeral":
+        require(env.get("FREE_STORAGE_CONFIRMED") == "false" and
+                env.get("EPHEMERAL_REVIEW_CONFIRMED") == "true",
+                "separate log-only review not confirmed")
+    else:
+        raise ValueError("unknown handoff mode")
+
+
 def effective_memory(mem_available, membership, root):
     """Account for remaining memory under visible cgroup ancestors."""
     root = pathlib.Path(root)
@@ -85,7 +97,7 @@ def main():
     parser.add_argument("mode", choices=["preflight", "bundle"])
     parser.add_argument("path", type=pathlib.Path)
     args = parser.parse_args()
-    confirmed(os.environ.get("FREE_STORAGE_CONFIRMED"))
+    authorize_validation(os.environ)
     if args.mode == "preflight":
         preflight(args.path)
     else:
