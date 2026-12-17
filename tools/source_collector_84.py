@@ -5,7 +5,7 @@ The caller must independently validate the exact local PBF pin and enforce
 process memory/disk/time limits. Each scan must exhaust its input; exceptions
 propagate and no report is returned on partial scans.
 """
-from source_audit_83 import TARGETS, CONTROLS, BASELINE, typed, insert, exact_stop_keys
+from source_audit_83 import TARGETS, CONTROLS, BASELINE, OPERATORS, typed, insert, exact_stop_keys
 
 MAX_ROWS=20000
 MAX_MEMBERS=4096
@@ -51,10 +51,11 @@ def collect(scan):
         if typed(row) in candidates:
             limited_insert(nodes,row)
     passes.append('station-and-stop-nodes')
-    station_stops={key:sorted(set().union(*(exact_stop_keys(a,station,nodes)
+    # Candidate stop membership only: do not credit absent or conflicting station objects.
+    candidate_stops={key:sorted(set().union(*(exact_stop_keys(a,station,nodes)
                          for a in areas.values()))) for key,station in
                    {**TARGETS,**CONTROLS}.items()}
-    stop_refs=set().union(*(set(v) for v in station_stops.values()))
+    stop_refs=set().union(*(set(v) for v in candidate_stops.values()))
     for row in scan('r'):
         t=row['tags']
         if typed(row)==BASELINE['route'] or (
@@ -71,9 +72,16 @@ def collect(scan):
     node_refs=refs(ways,'nodes')|{k for k in refs(routes,'members') if k.startswith('n')}
     require(len(node_refs)<=MAX_REFS,'reference cap')
     # Only retain nodes needed by the selected ways/routes, not nationwide coordinates.
+    seen=set()
     for row in scan('n'):
         k=typed(row)
-        if k in node_refs and k not in nodes:
+        if k not in node_refs:
+            continue
+        require(k not in seen, 'duplicate relevant node in incidence pass: '+k)
+        seen.add(k)
+        if k in nodes:
+            require(nodes[k]==row, 'conflicting node across passes: '+k)
+        else:
             limited_insert(nodes,row)
     passes.append('way-incidence-nodes')
     # Retain potentially relevant restrictions verbatim. No claim of legality:
@@ -86,11 +94,24 @@ def collect(scan):
                 typed(m) in restriction_refs for m in row['members']):
             limited_insert(restrictions,row)
     passes.append('restriction-relations')
-    missing=sorted((way_refs-set(ways))|(node_refs-set(nodes))|
-                   {k for k in wanted if k not in ways and k not in nodes})
+    station_stops={}; station_status={}
+    for code,key in {**TARGETS,**CONTROLS}.items():
+        station=(nodes if key.startswith('n') else ways).get(key)
+        tags=station['tags'] if station else {}
+        valid=(station is not None and tags.get('railway') in ('station','halt')
+               and tags.get('train')!='no' and tags.get('subway')!='yes'
+               and tags.get('light_rail')!='yes' and tags.get('station') not in ('subway','light_rail')
+               and tags.get('operator','') in (OPERATORS | {''}))
+        station_stops[code]=candidate_stops[code] if valid else []
+        station_status[code]=('typed-station-observed' if valid else
+                              'unknown-missing-station' if station is None else 'unknown-mode-or-identity')
+    present=set(nodes)|set(ways)|set(areas)|set(routes)|set(restrictions)
+    missing=sorted((way_refs|node_refs|wanted|area_refs|refs(routes,'members')|
+                    refs(restrictions,'members'))-present)
     require(len(missing)<=MAX_REFS,'missing reference cap')
     return {'schema':'offline-collector-84-v1','scanPasses':passes,
-            'stationStops':station_stops,'areas':areas,'routes':routes,
+            'stationStops':station_stops,'candidateStationStops':candidate_stops,
+            'stationIdentityStatus':station_status,'areas':areas,'routes':routes,
             'ways':ways,'nodes':nodes,'restrictions':restrictions,
             'missingReferences':missing,'restrictionStatus':'not-evaluated',
             'status':'observations-only'}
@@ -103,7 +124,8 @@ def pbf_scan(path,kind):
     import osmium
     entity={'n':osmium.osm.NODE,'w':osmium.osm.WAY,'r':osmium.osm.RELATION}[kind]
     for obj in osmium.FileProcessor(path,entities=entity):
-        row={'type':kind,'id':obj.id,'version':obj.version,'tags':dict(obj.tags)}
+        row={'type':kind,'id':obj.id,'version':obj.version,'tags':dict(obj.tags),
+             'timestamp':str(obj.timestamp)}
         if kind=='r':
             # Reject oversize relevant candidates in collect; don't silently truncate.
             row['members']=[{'type':m.type,'id':m.ref,'role':m.role} for m in obj.members]
