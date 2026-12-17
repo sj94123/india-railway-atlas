@@ -20,7 +20,7 @@ on:
     inputs:
       mode:
         type: choice
-        options: [test, stage, source-evidence, pbf-fixture]
+        options: [test, stage, source-evidence, pbf-fixture, ui-repair]
         default: test
       source_name:
         description: 'Exact dated Geofabrik India PBF filename (stage/source-evidence)'
@@ -442,3 +442,54 @@ jobs:
         if: always() && steps.gate.outcome == 'success' && inputs.source_name == 'r11137260-v72-once'
         working-directory: audit
         run: timeout 300s python tests/historical_relation_audit.py
+
+  ui_repair:
+    # Isolated review only; no source acquisition, deploy, artifact, or stage.
+    if: github.event.repository.private == false && github.event_name == 'workflow_dispatch' && inputs.mode == 'ui-repair' && github.ref == 'refs/heads/dev-ui-repair-82'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    concurrency:
+      group: railway-candidate-staging
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Require first attempt, exact reviewed SHA and no source/storage/stage
+        env:
+          REVIEW_SHA: ${{ inputs.candidate_sha }}
+          SOURCE_NAME: ${{ inputs.source_name }}
+          FREE_STORAGE: ${{ inputs.free_storage_confirmed }}
+          STAGE_REVIEW: ${{ inputs.stage_review_confirmed }}
+        run: |
+          set -euo pipefail
+          test "$GITHUB_RUN_ATTEMPT" = 1
+          [[ "$REVIEW_SHA" =~ ^[a-f0-9]{40}$ ]]
+          test "$REVIEW_SHA" = "$GITHUB_SHA"
+          test "$REVIEW_SHA" = "$(git rev-parse HEAD)"
+          test -z "$SOURCE_NAME"
+          test "$FREE_STORAGE" = false
+          test "$STAGE_REVIEW" = false
+          python -c 'import json; assert json.load(open("vercel.json"))["git"]["deploymentEnabled"]["dev-ui-repair-82"] is False'
+      - name: Install pinned browser and Leaflet
+        run: |
+          npm install --no-save playwright@1.56.1 leaflet@1.9.4
+          npx playwright install --with-deps chromium
+          node --check tests/basemap_repair_browser.cjs
+      - name: Local browser UI and unchanged candidate regression suite
+        env:
+          ATLAS_URL: http://127.0.0.1:8080/
+          ATLAS_FIXTURE_ONLY: "1"
+        run: |
+          set -euo pipefail
+          python -m http.server 8080 --bind 127.0.0.1 > "$RUNNER_TEMP/ui-repair-http.log" 2>&1 &
+          server=$!
+          trap 'kill "$server" || true' EXIT
+          curl --retry 10 --retry-connrefused --retry-delay 1 --fail --silent "$ATLAS_URL" -o /dev/null
+          node tests/basemap_repair_browser.cjs
+          node tests/browser.cjs
+          node tests/topology_browser.cjs
+          node tests/fresh_snapshot_browser_fixture.cjs
+          node tests/corrupt_overview_browser.cjs
+          node tests/p1_track_hit_browser.cjs
