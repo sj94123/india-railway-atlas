@@ -204,6 +204,10 @@ function attachment(graph,s){
   if(direct)return {kind:'rejected',reason:'direct-source-tier-not-integrated'};
   return {kind:'none',reason:'missing-evidence'};
  }
+ // JSON object key order is immaterial; array order and value types are not.
+ const canonicalEvidence=value=>JSON.stringify(value,(_key,v)=>
+  v&&typeof v==='object'&&!Array.isArray(v)?
+   Object.fromEntries(Object.keys(v).sort().map(k=>[k,v[k]])):v);
  function manifestAttachment(graph,s,m){
   if(!m||(!m.stationAssociationClaims&&!m.stationRoutingIncidence))return attachment(graph,s);
   const unresolved=reason=>({status:'attachment-unresolved',reason});
@@ -214,7 +218,7 @@ function attachment(graph,s){
   let member,stop;
   if(direct){
    const d=e.direct,n=d.rawNode;
-   if(!n||!d.filteredNode||JSON.stringify(n)!==JSON.stringify(d.filteredNode)||
+   if(!n||!d.filteredNode||canonicalEvidence(n)!==canonicalEvidence(d.filteredNode)||
       n.type!=='node'||s.osm_type!=='node'||String(n.id)!==String(s.id)||
       !Number.isSafeInteger(n.version)||n.version<1||!['station','halt'].includes(n.tags?.railway)||
       n.tags?.public_transport==='stop_position'||n.tags.railway!==s.tags?.railway||

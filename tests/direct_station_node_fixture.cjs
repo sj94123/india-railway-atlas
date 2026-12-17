@@ -14,7 +14,15 @@ const m={fixture:true,topologySchemaVersion:2,generated:'synthetic',cells:['22_7
 const copy=x=>JSON.parse(JSON.stringify(x)),run=(mm=m,rows=[w],x=a,y=b)=>T.route(rows,x,y,{manifest:mm});
 assert.equal(T.associationEvidence(m,a).kind,'direct');
 const f=run(),r=run(m,[w],b,a);assert.equal(f.status,'ok');assert.equal(r.status,'ok');assert(Math.abs(f.km-r.km)<1e-9);assert(f.attachments.every(x=>x.mode.includes('fixture proof')));
+const reordered=copy(m);
+for(const d of Object.values(reordered.stationRoutingIncidence.directStations)){
+ d.filteredNode={location:d.filteredNode.location,tags:Object.fromEntries(Object.entries(d.filteredNode.tags).reverse()),version:d.filteredNode.version,id:d.filteredNode.id,type:d.filteredNode.type};
+}
+const reversedTags={...a,tags:Object.fromEntries(Object.entries(a.tags).reverse())};
+assert.equal(run(reordered,[w],reversedTags,b).status,'ok','raw/filtered object order is not semantic');
 for(const mutate of [
+ mm=>mm.stationRoutingIncidence.directStations[2].filteredNode.location.reverse(),
+ mm=>mm.stationRoutingIncidence.directStations[2].filteredNode.tags.ref='OTHER',
  mm=>delete mm.stationRoutingIncidence.directStations[2],
  mm=>mm.fixture=false,
  mm=>mm.stationRoutingIncidence.directStations[2].competingStationIdentity=true,

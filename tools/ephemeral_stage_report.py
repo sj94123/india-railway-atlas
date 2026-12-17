@@ -190,9 +190,17 @@ def diagnostic(root, env, output=print):
                         {"a":x.get("a"),"b":x.get("b"),"status":x.get("status"),
                          "automatic":[v.get("status") for v in x.get("automatic",[])]}
                         for x in obj.get("pairs",[])]
+                    # Keep reason and census counts only if bounded; never drop the base
+                    # diagnostics simply because optional census metadata is too large.
+                    counters = {"reasons": obj.get("reasons", {}),
+                                "sourceAvailabilityCounts": obj.get("sourceAvailabilitySample", {}).get("counts", {})}
                     reduced["trackStatuses"] = [
                         {"id":x.get("id"),"tile":x.get("tile"),"status":x.get("status")}
                         for x in obj.get("trackSamples",[])]
+                    if len(canonical({**reduced, **counters})) <= 16*1024:
+                        reduced.update(counters)
+                    else:
+                        reduced["countersOmitted"] = "bounded diagnostic size exceeded"
                 elif name == NAMES[3]:
                     reduced = {"cases":[{k:x.get(k) for k in ("kind","mode","status")}
                                         for x in obj.get("cases",[])]}

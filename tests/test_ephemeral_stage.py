@@ -24,7 +24,7 @@ def source_fixture(env):
                                              "excludedCategories":{},"excludedWayIds":{}}}}
 
 
-def make_reports(root, env, source=None, route_padding="ok"):
+def make_reports(root, env, source=None, route_padding="ok", verbose_success=False):
     # Real oracle pair count and substantial synthetic raw tags, not real observations.
     source = source if source is not None else source_fixture(env)
     identity = {k:source[k] for k in ("candidateCommit","bindingSha256")}
@@ -52,6 +52,20 @@ def make_reports(root, env, source=None, route_padding="ok"):
              "minimumThresholds":{"eligible":3,"coverageMet":True,"directionalMet":False,
                                   "groups":{"westCentral":False,"Delhi":False,"eastNortheast":False}},
              "syntheticPadding":route_padding}
+    if verbose_success:
+        # Shape only: 24 automatic and 18 historical selected successes, not
+        # evidence of national acceptance. Use distinct ordered pair rows.
+        for i, pair in enumerate(route["pairs"]):
+            if i < 9:
+                pair["historicalEdgeSelection"] = [success, success]
+        route["automaticDirectionalSuccesses"] = 24
+        route["historicalSelectedDirectionalSuccesses"] = 18
+        route["sourceAvailabilitySample"] = {
+            "selection": "synthetic census shape, not an estimate",
+            "counts": {"none": 60, "unavailable": 4},
+            "rows": [{"id": str(i), "type": "node", "scope": "national",
+                      "evidence": "none" if i < 60 else "unavailable",
+                      "gaugeTagPresent": False} for i in range(64)]}
     raw_route = json.dumps(route, indent=2).encode()
     browser = {**identity,"status":"review-required-not-accepted",
                "machineReportSha256":sha(raw_route),"cases":[
@@ -179,6 +193,30 @@ class EphemeralStage(unittest.TestCase):
             self.assertEqual(len(docs[NAMES[3]]["cases"]),4)
             self.assertIn("missing-sample", [x["status"] for x in docs[NAMES[3]]["cases"]])
             self.assertLessEqual(len(canonical(docs[NAMES[2]])), LIMIT)
+
+    def test_verbose_success_report_roundtrip_and_failure_counters(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            make_reports(root, ENV, verbose_success=True)
+            lines = []
+            emit(root, ENV, lines.append)
+            report = reconstruct(lines, ENV["GITHUB_SHA"], 123, 1)[NAMES[2]]
+            self.assertEqual(report, json.loads((root/NAMES[2]).read_bytes()))
+            self.assertEqual(sum(len(p["automatic"]) for p in report["pairs"]), 24)
+            self.assertEqual(sum(len(p["historicalEdgeSelection"]) for p in report["pairs"]
+                                 if isinstance(p["historicalEdgeSelection"], list)), 18)
+            self.assertEqual(len(report["sourceAvailabilitySample"]["rows"]), 64)
+            self.assertLessEqual(len(canonical(report)), LIMIT)
+            failed = []
+            diagnostic(root, ENV, failed.append)
+            row = next(json.loads(x.split(" ",1)[1]) for x in failed
+                       if x.startswith("EVIDENCE_DIAGNOSTIC ") and NAMES[2] in x)
+            self.assertEqual(row["diagnosticOnly"]["reasons"], report["reasons"])
+            self.assertEqual(row["diagnosticOnly"]["sourceAvailabilityCounts"],
+                             report["sourceAvailabilitySample"]["counts"])
+            self.assertTrue(all(len(x) < 17000 for x in failed))
+            with self.assertRaises(ValueError):
+                reconstruct(failed, ENV["GITHUB_SHA"], 123, 1)
 
     def test_no_upload_workflow_and_exact_branch(self):
         workflow = (ROOT/".github/workflows/browser.yml").read_text()
