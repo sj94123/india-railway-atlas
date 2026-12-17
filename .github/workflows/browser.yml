@@ -20,7 +20,7 @@ on:
     inputs:
       mode:
         type: choice
-        options: [test, stage, source-evidence, pbf-fixture]
+        options: [test, stage, source-evidence, pbf-fixture, source-metadata-83]
         default: test
       source_name:
         description: 'Exact dated Geofabrik India PBF filename (stage/source-evidence)'
@@ -442,3 +442,37 @@ jobs:
         if: always() && steps.gate.outcome == 'success' && inputs.source_name == 'r11137260-v72-once'
         working-directory: audit
         run: timeout 300s python tests/historical_relation_audit.py
+
+  source_metadata_83:
+    # Metadata only; never stage, transfer the PBF, or upload artifacts.
+    if: github.event.repository.private == false && github.event_name == 'workflow_dispatch' && inputs.mode == 'source-metadata-83' && github.ref == 'refs/heads/dev-source-audit-83'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 2
+    concurrency:
+      group: railway-candidate-staging
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Verify exact separately approved metadata-only candidate
+        env:
+          REVIEW_SHA: ${{ inputs.candidate_sha }}
+          SOURCE_NAME: ${{ inputs.source_name }}
+          FREE_STORAGE: ${{ inputs.free_storage_confirmed }}
+          STAGE_REVIEW: ${{ inputs.stage_review_confirmed }}
+        run: |
+          set -euo pipefail
+          test "$GITHUB_RUN_ATTEMPT" = 1
+          [[ "$REVIEW_SHA" =~ ^[a-f0-9]{40}$ ]]
+          test "$REVIEW_SHA" = "$GITHUB_SHA"
+          test "$REVIEW_SHA" = "$(git rev-parse HEAD)"
+          test "$SOURCE_NAME" = india-261215.osm.pbf
+          test "$FREE_STORAGE" = false
+          test "$STAGE_REVIEW" = false
+          python -c 'import json; assert json.load(open("vercel.json"))["git"]["deploymentEnabled"]["dev-source-audit-83"] is False'
+      - name: Metadata protocol negative controls (no network)
+        run: timeout --kill-after=2s 10s python -m unittest discover -s tests -p test_source_metadata_83.py -v
+      - name: One bounded checksum GET and PBF HEAD only
+        run: timeout --kill-after=2s 40s python tools/source_metadata_83.py
