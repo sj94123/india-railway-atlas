@@ -20,7 +20,7 @@ on:
     inputs:
       mode:
         type: choice
-        options: [test, stage, source-evidence, pbf-fixture, ui-repair]
+        options: [test, stage, source-evidence, pbf-fixture, ui-repair, ui-preview-audit-85]
         default: test
       source_name:
         description: 'Exact dated Geofabrik India PBF filename (stage/source-evidence)'
@@ -488,6 +488,69 @@ jobs:
           trap 'kill "$server" || true' EXIT
           curl --retry 10 --retry-connrefused --retry-delay 1 --fail --silent "$ATLAS_URL" -o /dev/null
           node tests/basemap_repair_browser.cjs
+          node tests/browser.cjs
+          node tests/topology_browser.cjs
+          node tests/fresh_snapshot_browser_fixture.cjs
+          node tests/corrupt_overview_browser.cjs
+          node tests/p1_track_hit_browser.cjs
+
+  ui_preview_audit_85:
+    if: github.event.repository.private == false && github.event_name == 'workflow_dispatch' && inputs.mode == 'ui-preview-audit-85' && github.ref == 'refs/heads/dev-ui-preview-audit-85'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    concurrency:
+      group: railway-candidate-staging
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+          path: audit
+      - name: Require first attempt exact review and no storage or stage
+        env:
+          REVIEW_SHA: ${{ inputs.candidate_sha }}
+          SOURCE_NAME: ${{ inputs.source_name }}
+          FREE_STORAGE: ${{ inputs.free_storage_confirmed }}
+          STAGE_REVIEW: ${{ inputs.stage_review_confirmed }}
+        run: |
+          set -euo pipefail
+          test "$GITHUB_RUN_ATTEMPT" = 1
+          [[ "$REVIEW_SHA" =~ ^[a-f0-9]{40}$ ]]
+          test "$REVIEW_SHA" = "$GITHUB_SHA"
+          test "$REVIEW_SHA" = "$(git -C audit rev-parse HEAD)"
+          test -z "$SOURCE_NAME"
+          test "$FREE_STORAGE" = false
+          test "$STAGE_REVIEW" = false
+          python -c 'import json; assert json.load(open("audit/vercel.json"))["git"]["deploymentEnabled"]["dev-ui-preview-audit-85"] is False'
+      - uses: actions/checkout@v4
+        with:
+          ref: e3e28453f3bf9c0f126ef38d81d3550bdc15d491
+          persist-credentials: false
+          path: candidate
+      - name: Exact candidate and pinned browser tooling
+        working-directory: candidate
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = e3e28453f3bf9c0f126ef38d81d3550bdc15d491
+          npm install --no-save playwright@1.56.1 leaflet@1.9.4
+          npx playwright install --with-deps chromium
+          ln -s "$PWD/node_modules" ../audit/node_modules
+          node --check ../audit/tests/deployed_ui_audit_85.cjs
+      - name: Bounded hosted byte identity replay and one live Street viewport
+        working-directory: audit
+        run: node tests/deployed_ui_audit_85.cjs ../candidate
+      - name: Unchanged local selection and topology regression suite (separate scope)
+        working-directory: candidate
+        env:
+          ATLAS_URL: http://127.0.0.1:8080/
+          ATLAS_FIXTURE_ONLY: "1"
+        run: |
+          set -euo pipefail
+          python -m http.server 8080 --bind 127.0.0.1 > "$RUNNER_TEMP/ui85-http.log" 2>&1 &
+          server=$!
+          trap 'kill "$server" || true' EXIT
+          curl --retry 10 --retry-connrefused --retry-delay 1 --fail --silent "$ATLAS_URL" -o /dev/null
           node tests/browser.cjs
           node tests/topology_browser.cjs
           node tests/fresh_snapshot_browser_fixture.cjs
