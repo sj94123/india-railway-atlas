@@ -80,6 +80,7 @@ jobs:
           python tests/test_overview_guard.py -v
           python tests/test_railway_coverage.py -v
           git fetch --no-tags --depth=1 origin 7a6e8504d40702ac2afa7b52cb787f3681dac608
+          python tests/test_pinned_stage_download.py -v
           python tests/test_stage_resources.py -v
           python tests/test_stage_candidate.py -v
           node --check tests/fresh_snapshot.cjs
@@ -102,7 +103,7 @@ jobs:
 
   stage:
     # Manual, exact candidate branch only. Never PR/push/schedule or main.
-    if: github.event.repository.private == false && github.event_name == 'workflow_dispatch' && inputs.mode == 'stage' && github.ref == 'refs/heads/dev-raw-stop-incidence'
+    if: github.event.repository.private == false && github.event_name == 'workflow_dispatch' && inputs.mode == 'stage' && github.ref == 'refs/heads/dev-fresh-stage-86'
     runs-on: ubuntu-24.04
     # #72 sustained ~0.505 MB/s; keep ~45 minutes for generation and review.
     timeout-minutes: 120
@@ -122,14 +123,14 @@ jobs:
           set -euo pipefail
           test "$CANDIDATE_SHA" = "$(git rev-parse HEAD)"
           test "$CANDIDATE_SHA" = "$GITHUB_SHA"
-          [[ "$SOURCE_NAME" =~ ^india-[0-9]{6}\.osm\.pbf$ ]]
+          test "$SOURCE_NAME" = india-261215.osm.pbf
           git fetch --no-tags --depth=1 origin 7a6e8504d40702ac2afa7b52cb787f3681dac608
       - name: Require successful prior exact-SHA manual test job
         run: |
           set -euo pipefail
           runs=$(curl --fail --silent --show-error --proto '=https' "https://api.github.com/repos/$GITHUB_REPOSITORY/actions/workflows/browser.yml/runs?head_sha=$GITHUB_SHA&event=workflow_dispatch&status=success&per_page=100")
           found=false
-          for id in $(jq -r --arg sha "$GITHUB_SHA" '.workflow_runs[] | select(.head_sha == $sha and .head_branch == "dev-raw-stop-incidence") | .id' <<< "$runs"); do
+          for id in $(jq -r --arg sha "$GITHUB_SHA" '.workflow_runs[] | select(.head_sha == $sha and .head_branch == "dev-fresh-stage-86") | .id' <<< "$runs"); do
             [[ "$id" != "$GITHUB_RUN_ID" ]] || continue
             jobs=$(curl --fail --silent --show-error --proto '=https' "https://api.github.com/repos/$GITHUB_REPOSITORY/actions/runs/$id/jobs")
             if jq -e '.jobs | any(.name == "browser" and .conclusion == "success")' <<< "$jobs" >/dev/null; then
@@ -142,6 +143,11 @@ jobs:
           sudo apt-get update -q
           sudo apt-get install -y osmium-tool
           python -m pip install osmium==4.4.0
+      - name: Preflight browser tooling before nationwide transfer
+        run: |
+          npm install --no-save playwright@1.56.1
+          npx playwright install --with-deps chromium
+          node -e 'const {chromium}=require("playwright"); (async()=>{const b=await chromium.launch({headless:true}); await b.close()})().catch(e=>{console.error(e);process.exit(1)})'
       - name: Fail closed on unconfirmed storage or inadequate runner capacity
         env:
           FREE_STORAGE_CONFIRMED: ${{ inputs.free_storage_confirmed }}
@@ -155,23 +161,16 @@ jobs:
           SOURCE_NAME: ${{ inputs.source_name }}
         run: |
           set -euo pipefail
-          cd "$RUNNER_TEMP"
-          base=https://download.geofabrik.de/asia
-          export SOURCE_NAME base ATLAS_REPO="$GITHUB_WORKSPACE"
-          # Bound checksum and bulk transfer together; do not restart the large transfer.
-          /usr/bin/time -v timeout --kill-after=5s 4500s bash -euc '
-            (ulimit -f 64; curl --fail --proto "=https" --proto-redir "=https" --location --retry 2 --retry-max-time 60 --max-time 60 --max-filesize 65536 "$base/$SOURCE_NAME.md5" -o provider.md5)
-            PYTHONPATH="$ATLAS_REPO/tools" python -c "from stage_candidate import provider_checksum; import os,pathlib; print(provider_checksum(pathlib.Path(\"provider.md5\").read_text(encoding=\"ascii\"),os.environ[\"SOURCE_NAME\"]))"
-            (ulimit -f 2097152; curl --fail --proto "=https" --proto-redir "=https" --location --retry 0 --max-time 4380 --max-filesize 2147483648 "$base/$SOURCE_NAME" -o "$SOURCE_NAME")
-          '
-          test "$(stat -c %s provider.md5)" -le 65536
-          test "$(stat -c %s "$SOURCE_NAME")" -le 2147483648
+          test "$SOURCE_NAME" = india-261215.osm.pbf
+          /usr/bin/time -v timeout --kill-after=5s 4500s python tools/pinned_stage_download.py "$RUNNER_TEMP"
           df -h "$RUNNER_TEMP"
       - name: Generate and reconcile isolated snapshot
         env:
           SOURCE_NAME: ${{ inputs.source_name }}
         run: |
           set -euo pipefail
+          # Per-process address-space guard (not aggregate RSS); job timeout also applies.
+          ulimit -v 11010048
           /usr/bin/time -v python tools/stage_candidate.py stage --source "$RUNNER_TEMP/$SOURCE_NAME" --checksum "$RUNNER_TEMP/provider.md5" --name "$SOURCE_NAME" --output "$RUNNER_TEMP/railway-candidate" --revision "$GITHUB_SHA"
           sha256sum "$RUNNER_TEMP/railway-candidate/bundle/candidate-binding.json"
       - name: Verify bound bundle and enforce upload cap
@@ -196,10 +195,8 @@ jobs:
           set -euo pipefail
           bundle="$RUNNER_TEMP/railway-candidate/bundle"
           evidence="$RUNNER_TEMP/railway-candidate/review-evidence"
-          node tests/fresh_snapshot.cjs "$bundle" | tee "$evidence/fresh-snapshot-report.json"
+          node tests/fresh_snapshot.cjs "$bundle" 2> >(tee "$RUNNER_TEMP/fresh-route-error.log" >&2) | tee "$evidence/fresh-snapshot-report.json"
           sha256sum "$evidence/fresh-snapshot-report.json"
-          npm install --no-save playwright@1.56.1
-          npx playwright install --with-deps chromium
           # Ephemeral isolated runner only; preserve checkout's original data.
           mv data "$RUNNER_TEMP/legacy-data"
           ln -s "$bundle/snapshot" data
@@ -235,6 +232,17 @@ jobs:
           if-no-files-found: error
       - name: Fail if required actual browser cases not established
         run: test "$FRESH_BROWSER_STATUS" = 0
-      - name: Report final free disk
+      - name: Report bounded failure evidence and remove raw download
         if: always()
-        run: df -h "$RUNNER_TEMP"
+        run: |
+          echo "revision=$GITHUB_SHA run=$GITHUB_RUN_ID attempt=$GITHUB_RUN_ATTEMPT"
+          for f in "$RUNNER_TEMP/fresh-route-error.log" "$RUNNER_TEMP/railway-candidate/review-evidence/fresh-snapshot-report.json" "$RUNNER_TEMP/railway-candidate/review-evidence/fresh-browser-report.json"; do
+            if test -f "$f"; then
+              sha256sum "$f"
+              wc -c "$f"
+              tail -c 32768 "$f"
+              echo
+            fi
+          done
+          rm -f -- "$RUNNER_TEMP/india-261215.osm.pbf" "$RUNNER_TEMP/india-261215.osm.pbf.part" "$RUNNER_TEMP/provider.md5" "$RUNNER_TEMP/provider.md5.part"
+          df -h "$RUNNER_TEMP"

@@ -19,7 +19,9 @@ from filter_railway import filter_candidate, POLICY_VERSION, EXPRESSIONS, reconc
 from association_claims import station_claims
 from raw_stop_incidence import scan_raw_ways, checked_incidence, routing_incidence
 
-PROVIDER = "https://download.geofabrik.de/asia/"
+from pinned_stage_download import NAME as PIN_NAME, SIZE as PIN_SIZE, MD5 as PIN_MD5
+
+PROVIDER = "https://download.geofabrik.de/asia/india/"
 SHA = re.compile(r"[0-9a-f]{64}")
 REV = re.compile(r"[0-9a-f]{40}")
 
@@ -265,6 +267,9 @@ def stage(source, checksum, name, output, revision, *, fixture=False):
     require(source.name == name, "source filename mismatch")
     checksum_text = checksum.read_text(encoding="ascii")
     expected_md5 = provider_checksum(checksum_text, name)
+    if not fixture:
+        require(name == PIN_NAME and source.stat().st_size == PIN_SIZE and expected_md5 == PIN_MD5,
+                "approved source pin mismatch")
     require(md5(source) == expected_md5, "provider MD5 mismatch")
     source_sha = digest(source)
     base = baseline_hashes(ROOT, ROOT / "data", PINNED_BASELINE)

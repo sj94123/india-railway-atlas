@@ -21,7 +21,7 @@ from stage_candidate import incidence_binding
 class Candidate(unittest.TestCase):
     def test_provider(self):
         name = "india-261210.osm.pbf"
-        self.assertTrue(source_urls(name)[1].endswith(name + ".md5"))
+        self.assertEqual(source_urls(name), ("https://download.geofabrik.de/asia/india/" + name, "https://download.geofabrik.de/asia/india/" + name + ".md5"))
         for bad in ("india-latest.osm.pbf", "../india-261210.osm.pbf", "india-261299.osm.pbf"):
             with self.assertRaises(ValueError):
                 source_urls(bad)
@@ -321,9 +321,9 @@ class StagingIntegration(unittest.TestCase):
             stage=browser.split("\n  stage:\n",1)[1]
             self.assertIn("github.event_name == 'workflow_dispatch'",stage)
             self.assertIn("inputs.mode == 'stage'",stage)
-            self.assertIn("github.ref == 'refs/heads/dev-raw-stop-incidence'",stage)
+            self.assertIn("github.ref == 'refs/heads/dev-fresh-stage-86'",stage)
             self.assertNotIn("refs/heads/p1-topology-contract",stage)
-            self.assertIn('.head_branch == "dev-raw-stop-incidence"',stage)
+            self.assertIn('.head_branch == "dev-fresh-stage-86"',stage)
             self.assertIn('test "$CANDIDATE_SHA" = "$GITHUB_SHA"',stage)
             self.assertIn('.head_sha == $sha',stage)
             self.assertIn("contents: read",browser)
