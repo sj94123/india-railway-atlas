@@ -57,4 +57,56 @@ class Collector(unittest.TestCase):
         with patch('source_collector_84.MAX_MEMBERS',1):
             with self.assertRaises(ValueError): collect(lambda k:iter(rows[k]))
 
+    def test_missing_station_and_conflicting_mode(self):
+        rows=self.rows()
+        station=int(TARGETS['RTM'][1:])
+        rows['n']=[n for n in rows['n'] if n['id']!=station]
+        x=collect(lambda k:iter(rows[k]))
+        self.assertEqual(x['candidateStationStops']['RTM'],['n11'])
+        self.assertEqual(x['stationStops']['RTM'],[])
+        self.assertEqual(x['stationIdentityStatus']['RTM'],'unknown-missing-station')
+        rows['n'].append(obj('n',station,{'railway':'station','subway':'yes'}))
+        x=collect(lambda k:iter(rows[k]))
+        self.assertEqual(x['stationStops']['RTM'],[])
+        self.assertEqual(x['stationIdentityStatus']['RTM'],'unknown-mode-or-identity')
+
+    def test_way_station_typed_identity(self):
+        rows=self.rows()
+        nad=int(TARGETS['NAD'][1:])
+        rows['r'].append(obj('r',35,{'public_transport':'stop_area'},members=[
+            member('w',nad),member('n',11,'stop')]))
+        rows['n'].append(obj('n',nad,{'railway':'station'}))
+        x=collect(lambda k:iter(rows[k]))
+        self.assertEqual(x['stationStops']['NAD'],[])
+        self.assertEqual(x['candidateStationStops']['NAD'],['n11'])
+        rows['w'].append(obj('w',nad,{'railway':'station'},nodes=[12,13]))
+        x=collect(lambda k:iter(rows[k]))
+        self.assertEqual(x['stationStops']['NAD'],['n11'])
+        self.assertEqual(x['stationIdentityStatus']['NAD'],'typed-station-observed')
+
+    def test_incidence_duplicates_and_cross_pass_conflicts(self):
+        rows=self.rows()
+        self.assertEqual(collect(lambda k:iter(rows[k]))['nodes']['n11']['version'],1)
+        rows['n'].append(obj('n',12))
+        with self.assertRaisesRegex(ValueError,'duplicate relevant node'):
+            collect(lambda k:iter(rows[k]))
+        rows['n'].pop()
+        passes=0
+        def scan(k):
+            nonlocal passes
+            if k=='n':
+                passes+=1
+            for row in rows[k]:
+                yield dict(row,version=2) if k=='n' and passes==2 and row['id']==11 else row
+        with self.assertRaisesRegex(ValueError,'conflicting node across passes'):
+            collect(scan)
+
+    def test_missing_area_and_restriction_members(self):
+        rows=self.rows()
+        rows['r'][0]['members'].append(member('w',87,'platform'))
+        rows['r'][2]['members'].append(member('r',88,'via'))
+        x=collect(lambda k:iter(rows[k]))
+        for key in ('w87','r88','w22'):
+            self.assertIn(key,x['missingReferences'])
+
 if __name__=='__main__': unittest.main()
