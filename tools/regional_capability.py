@@ -13,11 +13,12 @@ import time
 
 from regional_real_host import (
     MEMORY, SCRATCH, PIDS, SHM, cgroup, docker, floors, inspect_state,
-    mounts, read, sample, left,
+    mounts, read, sample, left, failure,
 )
 
 LABEL = "atlas.regional.job"
-SCHEMA = "regional-capability-identity-v1"
+SCHEMA = "regional-capability-identity-v2"
+OP_STATES = {"never-attempted", "uncertain", "acknowledged"}
 NAME = re.compile(r"atlas-capability-[0-9a-f]{32}")
 CID = re.compile(r"[0-9a-f]{64}")
 IMAGE = re.compile(r"sha256:[0-9a-f]{64}")
@@ -31,7 +32,8 @@ def require_name(name):
 
 def validate_identity(state):
     if (not isinstance(state, dict) or state.get("schema") != SCHEMA
-            or not isinstance(state.get("createAcknowledged"), bool)):
+            or state.get("createState") not in OP_STATES
+            or state.get("startState") not in OP_STATES):
         raise ValueError("identity_schema")
     require_name(state.get("name"))
     cid = state.get("containerId")
@@ -39,11 +41,17 @@ def validate_identity(state):
     cg = state.get("cgroup")
     if cid is not None and (not isinstance(cid, str) or not CID.fullmatch(cid)):
         raise ValueError("identity_container")
-    if state["createAcknowledged"] and cid is None:
+    if state["createState"] == "acknowledged" and cid is None:
         raise ValueError("identity_create_ack")
+    if state["createState"] == "never-attempted" and cid is not None:
+        raise ValueError("identity_unattempted_create")
+    if state["startState"] != "never-attempted" and state["createState"] != "acknowledged":
+        raise ValueError("identity_start_before_create")
     if (pid is None) != (cg is None):
         raise ValueError("identity_cgroup_pair")
     if cg is not None:
+        if state["startState"] == "never-attempted":
+            raise ValueError("identity_unattempted_start")
         if (cid is None or not isinstance(pid, int) or isinstance(pid, bool)
                 or pid <= 0 or not isinstance(cg, str)):
             raise ValueError("identity_pid")
@@ -113,7 +121,8 @@ def verify_containment(state, image, repo, path, deadline):
     cannot erase cleanup identity. Never authorize a real transfer.
     """
     validate_identity(state)
-    if not state["createAcknowledged"] or not IMAGE.fullmatch(image):
+    if (state["createState"] != "acknowledged" or state["startState"] != "acknowledged"
+            or not IMAGE.fullmatch(image)):
         raise ValueError("capability_inputs")
     cid, name = state["containerId"], state["name"]
     info = require_owned(cid, name, deadline)
@@ -169,6 +178,8 @@ def cleanup_owned(state, deadline):
     known = state.get("containerId")
     cg = Path(state["cgroup"]) if state.get("cgroup") else None
     observed = set()
+    errors = []
+    unexpected_running = False
     for _ in range(3):
         left(deadline)
         for cid in owned_inventory(name, deadline):
@@ -177,14 +188,21 @@ def cleanup_owned(state, deadline):
             info = require_owned(cid, name, deadline)
             observed.add(cid)
             runtime = info["State"]
+            if runtime["Running"] and state["startState"] == "never-attempted":
+                unexpected_running = True
             if runtime["Running"] and cg is None:
-                cg = cgroup(runtime["Pid"], cid)
+                try:
+                    cg = cgroup(runtime["Pid"], cid)
+                except Exception as exc:
+                    # Ownership was verified independently. Failure to observe
+                    # cgroup must not prevent removing this owned container.
+                    errors.append({"stage": "cleanup_cgroup_discovery", **failure(exc)})
             for action in (["container", "kill", cid],
                            ["container", "rm", "--force", cid]):
                 try:
                     docker(action, deadline)
-                except (ValueError, TimeoutError):
-                    pass
+                except Exception as exc:
+                    errors.append({"stage": "cleanup_" + action[1], **failure(exc)})
         time.sleep(min(1, left(deadline, 1)))
     absent = not owned_inventory(name, deadline)
     # An acknowledged ID must also be absent from the global inventory,
@@ -193,13 +211,29 @@ def cleanup_owned(state, deadline):
         all_ids = docker(["container", "ls", "-a", "--no-trunc",
                           "--format", "{{.ID}}"], deadline).decode("ascii").splitlines()
         absent = absent and known not in all_ids
-    cg_absent = cg is not None and not cg.exists()
-    cg_empty = cg is not None and cg.exists() and "populated 0" in read(cg / "cgroup.events").splitlines()
+    cg_absent = cg_empty = False
+    if cg is not None:
+        try:
+            cg.stat()
+        except FileNotFoundError:
+            cg_absent = True
+        except OSError as exc:
+            errors.append({"stage": "cleanup_cgroup_stat", **failure(exc)})
+        else:
+            try:
+                cg_empty = "populated 0" in read(cg / "cgroup.events").splitlines()
+            except OSError as exc:
+                errors.append({"stage": "cleanup_cgroup_events", **failure(exc)})
+    late_create = state["createState"] == "uncertain"
+    late_start = state["startState"] == "uncertain"
+    never_started = state["startState"] == "never-attempted" and cg is None
+    if unexpected_running:
+        errors.append({"stage": "cleanup_unexpected_running_state"})
     return {"ownedContainerAbsent": absent, "cgroupIdentified": cg is not None,
             "identifiedCgroupAbsent": cg_absent, "identifiedCgroupUnpopulated": cg_empty,
-            "observedContainerIds": sorted(observed),
-            "createAcknowledged": state["createAcknowledged"],
-            "lateCreateRiskUnresolved": not state["createAcknowledged"],
-            "status": "observed-cleanup" if absent and (cg_absent or cg_empty)
-            and state["createAcknowledged"] else "incomplete",
+            "observedContainerIds": sorted(observed), "errors": errors,
+            "createState": state["createState"], "startState": state["startState"],
+            "lateCreateRiskUnresolved": late_create, "lateStartRiskUnresolved": late_start,
+            "status": "observed-cleanup" if absent and not errors and not late_create
+            and not late_start and (cg_absent or cg_empty or never_started) else "incomplete",
             "transferAuthorized": False}

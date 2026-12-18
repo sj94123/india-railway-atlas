@@ -15,7 +15,8 @@ CID = "2" * 64
 
 
 def state(**changes):
-    return dict(schema=cap.SCHEMA, name=NAME, createAcknowledged=False, **changes)
+    return dict(dict(schema=cap.SCHEMA, name=NAME, createState="never-attempted",
+                     startState="never-attempted"), **changes)
 
 
 class CapabilityControls(unittest.TestCase):
@@ -28,7 +29,7 @@ class CapabilityControls(unittest.TestCase):
             self.assertEqual(list(Path(root).iterdir()), [target])
 
     def test_invalid_identity(self):
-        for bad in (dict(state(), name="unrelated"), dict(state(), createAcknowledged=True),
+        for bad in (dict(state(), name="unrelated"), state(createState="acknowledged"),
                     state(containerId="short"), state(pid=4), state(containerId=CID, pid=4,
                     cgroup="/sys/fs/cgroup/../../tmp/" + CID)):
             with self.subTest(bad=bad), self.assertRaises(ValueError):
@@ -53,18 +54,47 @@ class CapabilityControls(unittest.TestCase):
 
     def test_empty_inventory_after_uncertain_create_is_incomplete(self):
         with patch.object(cap, "owned_inventory", return_value=[]), patch.object(cap.time, "sleep"):
-            result = cap.cleanup_owned(state(), time.monotonic() + 10)
+            result = cap.cleanup_owned(state(createState="uncertain"), time.monotonic() + 10)
         self.assertTrue(result["ownedContainerAbsent"])
         self.assertTrue(result["lateCreateRiskUnresolved"])
         self.assertEqual(result["status"], "incomplete")
 
     def test_unacknowledged_id_cannot_be_replaced(self):
-        known = state(containerId=CID)
+        known = state(containerId=CID, createState="uncertain")
         with patch.object(cap, "owned_inventory", return_value=["3" * 64]), \
              patch.object(cap, "require_owned") as inspect:
             with self.assertRaisesRegex(ValueError, "cleanup_unexpected_id"):
                 cap.cleanup_owned(known, time.monotonic() + 10)
             inspect.assert_not_called()
+
+    def test_never_attempted_is_distinct_from_uncertain(self):
+        with patch.object(cap, "owned_inventory", return_value=[]), patch.object(cap.time, "sleep"):
+            result = cap.cleanup_owned(state(), time.monotonic() + 10)
+        self.assertFalse(result["lateCreateRiskUnresolved"])
+        self.assertFalse(result["lateStartRiskUnresolved"])
+        self.assertEqual(result["status"], "observed-cleanup")
+
+    def test_unacknowledged_start_stays_incomplete(self):
+        journal = state(containerId=CID, createState="acknowledged", startState="uncertain")
+        with patch.object(cap, "owned_inventory", return_value=[]), patch.object(cap.time, "sleep"), \
+             patch.object(cap, "docker", return_value=b""):
+            result = cap.cleanup_owned(journal, time.monotonic() + 10)
+        self.assertTrue(result["lateStartRiskUnresolved"])
+        self.assertEqual(result["status"], "incomplete")
+
+    def test_cgroup_discovery_failure_does_not_skip_owned_removal(self):
+        journal = state(containerId=CID, createState="acknowledged", startState="acknowledged")
+        with patch.object(cap, "owned_inventory", side_effect=[[CID], [], [], []]), \
+             patch.object(cap.time, "sleep"), \
+             patch.object(cap, "require_owned", return_value={"State": {"Running": True, "Pid": 123}}), \
+             patch.object(cap, "cgroup", side_effect=PermissionError(13, "denied")), \
+             patch.object(cap, "docker", return_value=b"") as docker:
+            result = cap.cleanup_owned(journal, time.monotonic() + 10)
+        self.assertEqual(docker.call_args_list[0].args[0], ["container", "kill", CID])
+        self.assertEqual(docker.call_args_list[1].args[0], ["container", "rm", "--force", CID])
+        self.assertEqual(result["errors"][0]["errno"], 13)
+        self.assertTrue(result["ownedContainerAbsent"])
+        self.assertEqual(result["status"], "incomplete")
 
 
 if __name__ == "__main__":
