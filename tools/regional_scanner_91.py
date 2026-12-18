@@ -213,7 +213,22 @@ def report(raw, filtered, deadline):
                     and ref[2] in ("stop", "stop_entry_only", "stop_exit_only")}
         explicit -= {seed(code)}
         code_only = {k for k in exact if k[0] == "n"} - explicit - {seed(code)}
-        result[code] = {"seedId": CASES[code], "seedPresent": seed_record is not None,
+        # Acquisition is a broad source predicate, not eligible railway routing.
+        def incidence_counts(rows):
+            direct = [(k, v) for k, v in rows if v[0] == seed(code)]
+            return {"allWay": len(rows), "acquisition": sum(v[5] for _, v in rows),
+                    "outsideAcquisition": sum(not v[5] for _, v in rows),
+                    "directAllWay": len(direct),
+                    "directAcquisition": sum(v[5] for _, v in direct),
+                    "directOutsideAcquisition": sum(not v[5] for _, v in direct)}
+        result[code] = {"rawIncidenceCounts": incidence_counts(raw_rows),
+            "filteredIncidenceCounts": incidence_counts(filtered_rows),
+            "rawParentAreaLoss": len(areas - fareas),
+            "rawExactCodeObjectLoss": len(exact - fexact),
+            "seedFilteredPresent": seed(code) in fc,
+            "seedStationLike": bool(seed_record and station_like(seed_record)),
+            "seedLocationPresent": bool(seed_record and seed_record.get("location") is not None),
+            "seedId": CASES[code], "seedPresent": seed_record is not None,
             "seedExactCode": bool(seed_record and codes(seed_record) == {code}),
             "rawExactCodeObjects": sorted(exact), "filteredExactCodeObjects": sorted(fexact),
             "rawParentAreas": sorted(areas), "filteredParentAreas": sorted(fareas),

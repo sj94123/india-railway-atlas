@@ -5,7 +5,8 @@
       "dev-fresh-ephemeral-87": false,
       "dev-association-remediation-88": false,
       "dev-regional-diagnostic-90": false,
-      "dev-regional-scanner-91": false
+      "dev-regional-scanner-91": false,
+      "dev-regional-fixture-93": false
     }
   }
 }

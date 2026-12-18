@@ -20,7 +20,7 @@ on:
     inputs:
       mode:
         type: choice
-        options: [test, ephemeral, regional-metadata-90]
+        options: [test, ephemeral, regional-metadata-90, regional-fixture-93]
         default: test
       source_name:
         description: 'Exact dated Geofabrik PBF filename (ephemeral or regional metadata)'
@@ -288,3 +288,52 @@ jobs:
         run: timeout --kill-after=2s 10s python -m unittest discover -s tests -p test_regional_metadata_90.py -v
       - name: One exact dated PBF HEAD and one named checksum GET
         run: timeout --kill-after=2s 40s python tools/regional_metadata_90.py
+
+  regional_fixture_93:
+    # Manual synthetic fixture ONLY. No provider access, retained artifacts or deploy.
+    if: github.event.repository.private == false && github.event_name == 'workflow_dispatch' && inputs.mode == 'regional-fixture-93' && github.ref == 'refs/heads/dev-regional-fixture-93'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    concurrency:
+      group: railway-candidate-staging
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Verify reviewed fixture-only revision
+        env:
+          REVIEW_SHA: ${{ inputs.candidate_sha }}
+          SOURCE_NAME: ${{ inputs.source_name }}
+          FREE_STORAGE: ${{ inputs.free_storage_confirmed }}
+          EPHEMERAL_REVIEW: ${{ inputs.ephemeral_review_confirmed }}
+        run: |
+          set -euo pipefail
+          test "$GITHUB_RUN_ATTEMPT" = 1
+          [[ "$REVIEW_SHA" =~ ^[a-f0-9]{40}$ ]]
+          test "$REVIEW_SHA" = "$GITHUB_SHA"
+          test "$REVIEW_SHA" = "$(git rev-parse HEAD)"
+          test -z "$SOURCE_NAME"
+          test "$FREE_STORAGE" = false
+          test "$EPHEMERAL_REVIEW" = false
+          python -c 'import json; assert json.load(open("vercel.json"))["git"]["deploymentEnabled"]["dev-regional-fixture-93"] is False'
+      - name: Install previously exercised public runner fixture dependencies
+        run: |
+          set -euo pipefail
+          timeout --kill-after=5s 80s sudo apt-get update -q
+          timeout --kill-after=5s 55s sudo apt-get install -y osmium-tool
+          timeout --kill-after=5s 30s python -m pip install --no-cache-dir osmium==4.4.0
+      - name: Real v3 fixture and isolated regional adapter regression
+        run: |
+          set -euo pipefail
+          export TMPDIR="$(mktemp -d "$RUNNER_TEMP/regional-fixture-93.XXXXXX")"
+          trap 'rm -rf -- "$TMPDIR"' EXIT
+          timeout --kill-after=3s 20s python tests/test_filter_railway.py -v
+          timeout --kill-after=3s 15s python tools/test_regional_scanner_91.py -v
+          /usr/bin/time -v timeout --kill-after=3s 55s python tests/test_regional_fixture_93.py -v
+          echo "SYNTHETIC ONLY: no real-source qualification, download, upload or deployment"
+      - name: Cleanup bounded fixture directory
+        if: always()
+        run: |
+          find "$RUNNER_TEMP" -maxdepth 1 -type d -name 'regional-fixture-93.*' -exec rm -rf -- {} +
