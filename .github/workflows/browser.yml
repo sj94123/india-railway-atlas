@@ -352,8 +352,6 @@ jobs:
     concurrency:
       group: railway-candidate-staging
       cancel-in-progress: false
-    env:
-      CAP_ROOT: ${{ runner.temp }}/atlas-capability-${{ github.run_id }}-${{ github.run_attempt }}
     steps:
       - name: Fail closed before checkout on wrong branch, SHA, mode or approval
         env:
@@ -374,8 +372,10 @@ jobs:
           test "$EPHEMERAL_REVIEW" = false
           test "$CAPABILITY_REVIEW" = true
           umask 077
+          CAP_ROOT="$RUNNER_TEMP/atlas-capability-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
           mkdir -- "$CAP_ROOT"
           python -c 'import time; print(time.monotonic())' > "$CAP_ROOT/job-start"
+          printf 'CAP_ROOT=%s\n' "$CAP_ROOT" >> "$GITHUB_ENV"
       - uses: actions/checkout@v4
         with:
           ref: ${{ github.sha }}
@@ -419,7 +419,7 @@ jobs:
         if: always()
         run: |
           set -euo pipefail
-          if test -f "$CAP_ROOT/job-start" && test -d "$CAP_ROOT/source"; then
+          if test -n "${CAP_ROOT:-}" && test -f "$CAP_ROOT/job-start" && test -d "$CAP_ROOT/source"; then
             python tools/regional_capability.py cleanup "$CAP_ROOT" "$CAP_ROOT/source" "$GITHUB_SHA" "$(cat "$CAP_ROOT/job-start")"
           else
             echo "Capability container operations not reached; no transfer or acceptance."

@@ -300,6 +300,14 @@ def bounded_output(proc, deadline, initial=b"", first_line=False):
                 raise ValueError("worker_output_cap")
 
 
+def scoped_failure(exc):
+    result = failure(exc)
+    path = getattr(exc, "filename", None)
+    if isinstance(path, str) and re.fullmatch(r"/proc/(?:[0-9]+|self)/(?:root/[^\s]*|mountinfo|status|cgroup|ns/time)", path):
+        result["failedProcPath"] = path
+    return result
+
+
 def emit(value):
     payload = json.dumps(value, sort_keys=True, ensure_ascii=True, allow_nan=False)
     if len(payload) > CAP:
@@ -352,7 +360,10 @@ def stop_group(journal, deadline):
                 continue
             if other["pgid"] == pid or other["session"] == pid:
                 # Zombies cannot make further daemon requests.
-                fields = read(f"/proc/{entry.name}/stat").rsplit(")", 1)[1].split()
+                try:
+                    fields = read(f"/proc/{entry.name}/stat").rsplit(")", 1)[1].split()
+                except (FileNotFoundError, ProcessLookupError):
+                    continue
                 if fields[0] != "Z":
                     members.append(other["pid"])
         if not members:
@@ -419,9 +430,13 @@ def live_case(case, directory, repo, sha, image, job_start):
             # Deliberately inject a discovery error AFTER ownership and start
             # are known, BEFORE saving cgroup identity; outer cleanup must
             # independently rediscover and remove. Not a real procfs denial.
-            emit({"case":case, "status":"expected-fault", "stage":"injected_cgroup_discovery",
-                  "errno":13, "transferAuthorized":False})
-            return 3
+            atomic_json(directory / "ready.json",
+                        {"case":case, "stage":"injected_cgroup_discovery", "errno":13,
+                         "injected":True,"transferAuthorized":False})
+            # Preserve the live worker for the supervisor to identify its
+            # cgroup independently. No token can be sent in this path.
+            while True:
+                time.sleep(min(0.5, left(work_end)))
         stage = "host_containment"
         host = verify_containment(state, image, repo, path, setup_end)
         if case == "watchdog":
@@ -458,7 +473,7 @@ def live_case(case, directory, repo, sha, image, job_start):
     except Exception as exc:
         if stage == "host_containment" and path.is_file():
             stage = json.loads(path.read_text()).get("stage", stage)
-        emit({"case":case,"status":"incomplete","stage":stage,**failure(exc),
+        emit({"case":case,"status":"incomplete","stage":stage,**scoped_failure(exc),
               "transferAuthorized":False})
         return 2
     finally:
@@ -486,6 +501,7 @@ def supervise_case(case, root, repo, sha, image, job_start):
     directory.mkdir(mode=0o700)
     proc = None
     killed_by_watchdog = False
+    recovered_fault = None
     result = {"case":case, "status":"incomplete"}
     end = min(job_start + SETUP + WORK, time.monotonic() + (205 if case == "fixture" else 55))
     cleanup_end = min(job_start + SETUP + WORK + CLEANUP, end+30)
@@ -500,7 +516,27 @@ def supervise_case(case, root, repo, sha, image, job_start):
                 raise ValueError("launcher_group_not_isolated")
             atomic_json(directory / "launcher.json", journal)
             while proc.poll() is None:
-                if case == "watchdog" and (directory / "ready.json").is_file():
+                if case in ("watchdog", "cgroup-fault") and (directory / "ready.json").is_file():
+                    # The simulated observation-failure case must preserve
+                    # independently identified live cgroup evidence BEFORE
+                    # terminating the attached client's process group.
+                    if case == "cgroup-fault":
+                        recovered_fault = json.loads((directory / "ready.json").read_text())
+                        if recovered_fault != {"case":case,"stage":"injected_cgroup_discovery",
+                                               "errno":13,"injected":True,"transferAuthorized":False}:
+                            raise ValueError("fault_marker_identity")
+                        path = directory / "identity.json"
+                        identity = validate_identity(json.loads(path.read_text()))
+                        if identity["startState"] != "acknowledged" or identity.get("cgroup"):
+                            raise ValueError("fault_identity_state")
+                        cid = identity["containerId"]
+                        info = require_owned(cid, identity["name"], end)
+                        if (not info["State"]["Running"] or info["Image"] != image
+                                or info["HostConfig"]["NetworkMode"] != "none"):
+                            raise ValueError("fault_runtime_identity")
+                        pid = info["State"]["Pid"]
+                        cg = cgroup(pid, cid)
+                        atomic_identity(path, dict(identity, pid=pid, cgroup=str(cg)))
                     # Independent watchdog negative control: expire the waiting
                     # launcher, including its attached Docker client.
                     time.sleep(min(0.25, left(end)))
@@ -514,7 +550,12 @@ def supervise_case(case, root, repo, sha, image, job_start):
                 if proc.wait(timeout=left(cleanup_end)) != -signal.SIGKILL:
                     raise ValueError("watchdog_exit")
                 result = {"case":case,"status":"passed","watchdogTerminatedLauncher":True,
-                          "host":json.loads((directory / "ready.json").read_text())}
+                          "transferAuthorized":False}
+                if case == "cgroup-fault":
+                    result["injectedFault"] = recovered_fault
+                    result["outerCgroupRecovered"] = True
+                else:
+                    result["host"] = json.loads((directory / "ready.json").read_text())
             else:
                 with (directory / "launcher.log").open("rb") as logread:
                     raw = logread.read(CAP+1)
@@ -523,9 +564,9 @@ def supervise_case(case, root, repo, sha, image, job_start):
                 result = json.loads(raw)
                 if result.get("case") != case:
                     raise ValueError("launcher_case_identity")
-                if case == "cgroup-fault" and proc.returncode == 3 and result.get("status") == "expected-fault":
-                    result["status"] = "passed"
-                elif proc.returncode != 0:
+                if (proc.returncode != 0 or result.get("status") != "passed"
+                        or result.get("transferAuthorized") is not False
+                        or case in ("watchdog", "cgroup-fault")):
                     result["status"] = "incomplete"
     except Exception as exc:
         result = {"case":case,"status":"incomplete","stage":"outer_watchdog",**failure(exc)}
@@ -559,6 +600,8 @@ def main():
     root = args.root.resolve(strict=True)
     repo = args.repo.resolve(strict=True)
     if (not re.fullmatch(r"[0-9a-f]{40}", args.sha) or root.stat().st_mode & 0o077
+            or repo != root / "source" or not repo.is_dir()
+            or any(c in str(repo) for c in (",", "\n", "\r"))
             or not root.is_relative_to(Path(os.environ["RUNNER_TEMP"]).resolve())
             or root.name != "atlas-capability-"+os.environ["GITHUB_RUN_ID"]+"-"+os.environ["GITHUB_RUN_ATTEMPT"]):
         raise ValueError("capability_cli_scope")
@@ -596,11 +639,11 @@ def main():
             if result["status"] != "passed":
                 break
         if len(report["cases"]) == len(CASES) and all(x["status"] == "passed" for x in report["cases"]):
-            report["status"] = "capability-controls-passed"
+            report["status"] = "capability-controls-passed-pending-always-cleanup"
     except Exception as exc:
         report.update(stage=stage, **failure(exc))
     emit(report)
-    return int(report["status"] != "capability-controls-passed")
+    return int(report["status"] != "capability-controls-passed-pending-always-cleanup")
 
 
 if __name__ == "__main__":

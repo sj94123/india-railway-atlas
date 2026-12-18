@@ -1,5 +1,7 @@
 """Offline, actual-import controls for capability-only host helpers."""
 import json
+import os
+import subprocess
 import sys
 from pathlib import Path
 import tempfile
@@ -95,6 +97,21 @@ class CapabilityControls(unittest.TestCase):
         self.assertEqual(result["errors"][0]["errno"], 13)
         self.assertTrue(result["ownedContainerAbsent"])
         self.assertEqual(result["status"], "incomplete")
+
+    def test_early_exit_before_initial_report_is_not_success(self):
+        child = subprocess.Popen([sys.executable, "-c", "pass"], stdout=subprocess.PIPE)
+        try:
+            with self.assertRaisesRegex(ValueError, "worker_early_exit"):
+                cap.bounded_output(child, time.monotonic() + 5, first_line=True)
+        finally:
+            child.wait(timeout=5)
+            child.stdout.close()
+
+    def test_self_proc_identity_matches_group(self):
+        observed = cap.proc_identity(os.getpid())
+        self.assertEqual(observed["pgid"], os.getpgrp())
+        self.assertEqual(observed["session"], os.getsid(0))
+        self.assertGreater(observed["startTicks"], 0)
 
 
 if __name__ == "__main__":
