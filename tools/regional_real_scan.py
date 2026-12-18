@@ -8,6 +8,7 @@ No raw objects, route qualification or durable outputs are published.
 import argparse
 from collections import Counter
 import hashlib
+import datetime
 import importlib.metadata
 import json
 import math
@@ -63,10 +64,10 @@ class Passes:
             self.observe(name, "started")
             for row in reader(mode, wanted):
                 self.check()
-                if label == "raw" and mode == "inventory":
+                if mode == "inventory":
                     for code in CASES:
                         if row["key"] == seed(code):
-                            locations[code] = row.get("location")
+                            locations[label][code] = row.get("location")
                 yield row
             self.observe(name, "completed")
         return read
@@ -81,9 +82,10 @@ def geometry(locations):
         raise ValueError("seed_reference_binding")
     result = {}
     for code, (nid, lon, lat) in REFS.items():
-        loc = locations.get(code)
+        loc = locations["raw"].get(code)
         item = {"seed": "n" + str(nid), "retainedLonLat": [lon, lat],
-                "rawLonLat": None, "distanceM": None,
+                "rawLonLat": None, "filteredLonLat": None, "distanceM": None,
+                "rawFilteredMatch": None,
                 "datedPolygonVerified": False}
         if loc is not None:
             if (len(loc) != 2 or not all(math.isfinite(v) for v in loc)
@@ -94,8 +96,42 @@ def geometry(locations):
             a += (math.cos(math.radians(lat)) * math.cos(math.radians(loc[1]))
                   * math.sin(math.radians(loc[0] - lon) / 2) ** 2)
             item["distanceM"] = round(12742000 * math.asin(math.sqrt(min(1, a))), 2)
+        other = locations["filtered"].get(code)
+        if other is not None:
+            if (len(other) != 2 or not all(math.isfinite(v) for v in other)
+                    or not -180 <= other[0] <= 180 or not -90 <= other[1] <= 90):
+                raise ValueError("invalid_filtered_seed_location")
+            item["filteredLonLat"] = other
+        if loc is not None and other is not None:
+            item["rawFilteredMatch"] = loc == other
+            if loc != other:
+                raise ValueError("filtered_seed_location_changed")
         result[code] = item
     return result
+
+def audit_summary(v3, passes):
+    inventory = v3["stopAreaInventory"]
+    requested = {m["type"] for rel in inventory["relations"] for m in rel["members"]}
+    if not requested <= {"n", "w", "r"}:
+        raise ValueError("unexpected_member_type")
+    expected = {"filter:tags-filter-command", "raw:stop_areas", "filtered:stop_areas"}
+    expected |= {label + ":members:" + kind for label in ("raw", "filtered") for kind in requested}
+    observed = {name for name in passes.started if ":scanner:" not in name}
+    if observed != expected or any(passes.completed[name] != 1 for name in expected):
+        raise ValueError("filter_pass_inventory")
+    for label in ("raw", "filtered"):
+        for mode in ("inventory", "ways"):
+            if passes.completed[label + ":scanner:" + mode] != 1:
+                raise ValueError("scanner_pass_inventory")
+    keys = ("rawRelationCount", "filteredRelationCount", "rawTypedMemberCount",
+            "filteredTypedMemberCount", "coverageCategories", "invalidRelationTypeCount",
+            "relationsWithMissingSourceMembers")
+    return {**{key: inventory[key] for key in keys},
+            "missingSourceMemberOccurrences": sum(len(row["missingFromSource"])
+                                                   for row in inventory["relationSummaries"]),
+            "expectedFilterPasses": sorted(expected),
+            "scope": inventory["scope"]}
+
 
 def run(source, deadline, passes):
     source = source.resolve(strict=True)
@@ -119,11 +155,19 @@ def run(source, deadline, passes):
                           source_url=URL, observe=passes.observe)
     if v3["policySha256"] != POLICY or v3["fixture"]:
         raise ValueError("filter_policy")
-    locations = {}
+    locations = {"raw": {}, "filtered": {}}
     findings = report(passes.wrap("raw", osmium_reader(source), locations),
                       passes.wrap("filtered", osmium_reader(filtered), locations), deadline)
     if not passes.evidence()["allStartedCompleted"]:
         raise ValueError("incomplete_passes")
+    audit = audit_summary(v3, passes)
+    timestamp = datetime.datetime.fromisoformat(v3["upstream"]["replicationTimestamp"].replace("Z", "+00:00"))
+    # Dated Geofabrik extract should have replication date on or just before
+    # its file date. This is a sanity check, not independently verified polygon.
+    if timestamp.tzinfo is None or not (
+            datetime.datetime(2026, 12, 14, tzinfo=datetime.timezone.utc)
+            <= timestamp <= datetime.datetime(2026, 12, 16, tzinfo=datetime.timezone.utc)):
+        raise ValueError("replication_date_outside_expected_window")
     # Retain summary evidence only; no bulk relation/member lists.
     cases = {}
     for code, row in findings["cases"].items():
@@ -137,6 +181,8 @@ def run(source, deadline, passes):
         "schema": "regional-real-scan-v1", "status": "complete-scan-stage-only",
         "source": {**identity, "url": URL, "timestamp": v3["upstream"]["replicationTimestamp"]},
         "filtered": v3["filtered"], "policySha256": POLICY,
+        "v3Audit": audit, "datedPolygonVerified": False,
+        "geographyStatus": "unverified-polygon",
         "fileSha256": {str(p.relative_to(ROOT)): sha(p) for p in (
             ROOT / "scripts/filter_railway.py", ROOT / "tools/regional_scanner_91.py",
             Path(__file__).resolve())},
@@ -156,11 +202,12 @@ def run(source, deadline, passes):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("source", type=Path)
-    parser.add_argument("--remaining-seconds", type=int, required=True)
+    parser.add_argument("--work-deadline", type=float, required=True,
+                        help="Absolute host monotonic deadline, no reset after setup")
     args = parser.parse_args()
-    if not 0 < args.remaining_seconds <= 960:
-        parser.error("remaining scan-stage budget must be 1..960 seconds")
-    deadline = time.monotonic() + args.remaining_seconds
+    deadline = args.work_deadline
+    if not math.isfinite(deadline) or not 0 < deadline - time.monotonic() <= 960:
+        parser.error("absolute work deadline must be within 960 seconds")
     passes = Passes(deadline)
     try:
         value = run(args.source, deadline, passes)
