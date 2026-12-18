@@ -49,21 +49,25 @@ def object_record(obj, kind):
     return record
 
 
-def stop_areas(path):
+def stop_areas(path, observe=None, label=None):
     import osmium
     result = {}
     # Independent scan of raw relation entities, not the tags-filter output
     # and not a station/rail mode predicate. Retain malformed types for audit.
+    if observe:
+        observe(label + ':stop_areas', 'started')
     for obj in osmium.FileProcessor(str(path), osmium.osm.RELATION):
         if obj.tags.get("public_transport") != "stop_area":
             continue
         if obj.id in result:
             raise ValueError("Duplicate stop-area relation ID")
         result[obj.id] = object_record(obj, "r")
+    if observe:
+        observe(label + ":stop_areas", "completed")
     return result
 
 
-def referenced_members(path, relations):
+def referenced_members(path, relations, observe=None, label=None):
     import osmium
     requested = {"n": set(), "w": set(), "r": set()}
     for relation in relations.values():
@@ -76,6 +80,8 @@ def referenced_members(path, relations):
                            ("r", osmium.osm.RELATION)):
         if not requested[kind]:
             continue
+        if observe:
+            observe(label + ':members:' + kind, 'started')
         scan = osmium.FileProcessor(str(path), entities).with_filter(
             osmium.filter.IdFilter(requested[kind]))
         for obj in scan:
@@ -83,6 +89,8 @@ def referenced_members(path, relations):
             if key in result:
                 raise ValueError("Duplicate typed stop-area member ID: " + key)
             result[key] = object_record(obj, kind)
+        if observe:
+            observe(label + ':members:' + kind, 'completed')
     return result
 
 
@@ -147,15 +155,16 @@ def reconcile_stop_areas(raw, filtered, raw_members, filtered_members):
     }
 
 
-def audit_stop_areas(source, output):
-    raw, filtered = stop_areas(source), stop_areas(output)
+def audit_stop_areas(source, output, observe=None):
+    raw = stop_areas(source, observe, 'raw')
+    filtered = stop_areas(output, observe, 'filtered')
     # Check the exact relation IDs, versions, tags and ordered typed member roles.
     # Check direct member existence and contents independently in both files.
-    return reconcile_stop_areas(raw, filtered, referenced_members(source, raw),
-                                referenced_members(output, raw))
+    return reconcile_stop_areas(raw, filtered, referenced_members(source, raw, observe, 'raw'),
+                                referenced_members(output, raw, observe, 'filtered'))
 
 
-def filter_candidate(source, output, evidence, expected_sha256, source_url=None, fixture=False):
+def filter_candidate(source, output, evidence, expected_sha256, source_url=None, fixture=False, observe=None):
     source, output, evidence = map(lambda p: pathlib.Path(p).resolve(), (source, output, evidence))
     if len({source, output, evidence}) != 3 or output.exists() or evidence.exists():
         raise ValueError("Candidate paths must be distinct and outputs must not exist")
@@ -173,8 +182,12 @@ def filter_candidate(source, output, evidence, expected_sha256, source_url=None,
         raise ValueError("Upstream PBF lacks a timezone-aware replication timestamp")
     version = command_text("osmium", "--version")
     command = ["osmium", "tags-filter", str(source), *EXPRESSIONS, "-o", str(output)]
+    if observe:
+        observe('filter:tags-filter-command', 'started')
     subprocess.run(command, check=True)
-    associations = audit_stop_areas(source, output)
+    if observe:
+        observe('filter:tags-filter-command', 'completed')
+    associations = audit_stop_areas(source, output, observe)
     if sha256(source) != digest:
         raise ValueError("Upstream input changed while filtering")
     policy = {"version": POLICY_VERSION, "expressions": list(EXPRESSIONS),
