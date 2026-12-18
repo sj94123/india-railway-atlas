@@ -13,7 +13,6 @@ import shutil
 import stat
 import subprocess
 import time
-import uuid
 
 GIB = 1024**3
 MIB = 1024**2
@@ -138,13 +137,41 @@ def mounts(pid):
     return observed
 
 
-def verify(cid, image, repo, deadline):
+def failure(exc):
+    # Never expose arbitrary subprocess output, URLs or environment values.
+    code = str(exc)
+    result = {"failureType":type(exc).__name__}
+    if isinstance(exc,(ValueError,TimeoutError)) and re.fullmatch(r"[a-z][a-z0-9_]{0,79}",code):
+        result["failureCode"] = code
+    if isinstance(exc,OSError):
+        result["errno"] = exc.errno
+    return result
+
+
+def inspect_state(cid, deadline):
     items = json.loads(docker(["container","inspect",cid],deadline))
-    if len(items)!=1:
-        raise ValueError("inspect_count")
-    info=items[0]
-    cfg,hc,state=info["Config"],info["HostConfig"],info["State"]
+    if len(items)!=1 or items[0]["Id"]!=cid:
+        raise ValueError("inspect_identity")
+    return items[0]
+
+
+def remember_identity(info, cid, identity):
+    state = info["State"]
+    identity["containerId"] = cid
+    pid = state["Pid"]
+    if state["Running"] and pid > 0:
+        identity["pid"] = pid
+        cg = cgroup(pid,cid)
+        identity["cgroup"] = str(cg)
+    return state
+
+
+def verify(cid, image, repo, name, identity, deadline):
+    info=inspect_state(cid,deadline)
+    state=remember_identity(info,cid,identity)
+    cfg,hc=info["Config"],info["HostConfig"]
     if (info["Id"]!=cid or info["Image"]!=image or not state["Running"]
+        or (cfg.get("Labels") or {}).get("atlas.regional.job")!=name
         or cfg["User"]!="65532:65532" or not hc["ReadonlyRootfs"]
         or hc["Privileged"] or hc.get("CapAdd") or set(hc.get("CapDrop") or [])!={"ALL"}
         or not any(s in ("no-new-privileges","no-new-privileges:true") for s in hc.get("SecurityOpt") or [])
@@ -164,32 +191,45 @@ def verify(cid, image, repo, deadline):
         raise ValueError("worker_privileges")
     if os.readlink(f"/proc/{pid}/ns/time")!=os.readlink("/proc/self/ns/time"):
         raise ValueError("clock_namespace")
-    cg=cgroup(pid,cid)
-    return cg,{"mountCapacities":mounts(pid),"sample":sample(cg)}
+    cg=Path(identity["cgroup"])
+    identity["stage"]="host_mountinfo_and_capacity"
+    capacities=mounts(pid)
+    identity["stage"]="host_cgroup_sample"
+    return cg,{"mountCapacities":capacities,"lastLiveSample":sample(cg)}
 
 
 def cleanup(name,cid,cg,deadline):
-    for action in (["container","kill",name],["container","rm","--force",name]):
+    # Never kill a name collision or a container not created by this job.
+    if cid is None:
+        rows=docker(["container","ls","-a","--no-trunc","--filter",
+                     "label=atlas.regional.job="+name,"--format","{{.ID}} {{.Names}}"],deadline)
+        candidates=[row.split()[0] for row in rows.decode("ascii").splitlines()
+                    if row.split()[-1:]==[name]]
+        if len(candidates)>1:
+            raise ValueError("cleanup_identity_ambiguous")
+        cid=candidates[0] if candidates else None
+    actions=(["container","kill",cid],["container","rm","--force",cid]) if cid else ()
+    for action in actions:
         try:
             docker(action,deadline)
         except (ValueError,TimeoutError):
             pass
     listing=docker(["container","ls","-a","--no-trunc","--format","{{.ID}} {{.Names}}"],deadline)
-    if any(row.split()[-1:]==[name] or (cid and row.split()[:1]==[cid])
-           for row in listing.decode("ascii").splitlines()):
+    if any(cid and row.split()[:1]==[cid] for row in listing.decode("ascii").splitlines()):
         raise ValueError("container_cleanup_unproved")
     exists=cg is not None and cg.exists()
     if exists and "populated 0" not in read(cg/"cgroup.events").splitlines():
         raise ValueError("descendant_cleanup_unproved")
     # Absence of the Docker object is not proof of image/build-cache cleanup.
     # If the cgroup identity was never established, say so.
-    return {"containerAbsent":True,"cgroupIdentified":cg is not None,
+    return {"ownedContainerAbsent":True,"cgroupIdentified":cg is not None,
             "identifiedCgroupAbsent":cg is not None and not exists,
             "identifiedCgroupUnpopulated":bool(exists)}
 
 
 def worker_arguments(repo, reviewed_sha, image, job_start, name):
-    return ["container","create","--name",name,"--pull=never","--interactive",
+    return ["container","create","--name",name,"--label","atlas.regional.job="+name,
+            "--pull=never","--interactive",
             "--user","65532:65532","--read-only","--cap-drop=ALL","--security-opt","no-new-privileges",
             "--memory",str(MEMORY),"--memory-swap",str(MEMORY),"--pids-limit",str(PIDS),
             "--shm-size",str(SHM),"--ipc","private","--restart=no","--log-driver=none",
@@ -202,11 +242,12 @@ def worker_arguments(repo, reviewed_sha, image, job_start, name):
             "--memory-ceiling",str(MEMORY),"--scratch-ceiling",str(SCRATCH),"--pids-ceiling",str(PIDS)]
 
 
-def run_worker(repo, reviewed_sha, image, job_start):
+def run_worker(repo, reviewed_sha, image, job_start, name):
     """Draft worker phase only, after outer setup/approval; not standalone."""
     repo=Path(repo).resolve(strict=True)
     if ("," in str(repo) or not re.fullmatch(r"[0-9a-f]{40}",reviewed_sha)
         or not re.fullmatch(r"sha256:[0-9a-f]{64}",image)
+        or not re.fullmatch(r"atlas-regional-[0-9a-f]{32}",name)
         or not 0<=time.monotonic()-job_start<SETUP):
         raise ValueError("launcher_inputs")
     setup_end=job_start+SETUP
@@ -216,15 +257,20 @@ def run_worker(repo, reviewed_sha, image, job_start):
     if cmd(["git","-C",str(repo),"status","--porcelain","--untracked-files=all"],setup_end):
         raise ValueError("candidate_dirty")
     floors(repo)
-    name="atlas-regional-"+uuid.uuid4().hex
+    # The outer watchdog must choose and retain this unique name beforehand.
     cg=cid=p=None
+    identity={"containerName":name,"stage":"create"}
+    host={}
+    final_state=None
     data=bytearray()
     result=None
     stage="create"
     try:
-        cid=docker(worker_arguments(repo,reviewed_sha,image,job_start,name),setup_end).decode().strip()
-        if not re.fullmatch(r"[0-9a-f]{64}",cid):
+        created=docker(worker_arguments(repo,reviewed_sha,image,job_start,name),setup_end).decode().strip()
+        if not re.fullmatch(r"[0-9a-f]{64}",created):
             raise ValueError("container_id")
+        cid=created
+        identity["containerId"]=cid
         stage="containment"
         p=subprocess.Popen(["docker","container","start","-ai",cid],stdin=subprocess.PIPE,
                            stdout=subprocess.PIPE,stderr=subprocess.STDOUT)
@@ -243,7 +289,8 @@ def run_worker(repo, reviewed_sha, image, job_start):
                 or obs.get("status")!="observations-only" or obs.get("blockers")
                 or obs.get("transferAuthorized") is not False):
                 raise ValueError("worker_observation")
-            cg,host=verify(cid,image,repo,setup_end)
+            identity["stage"]="host_identity_and_controls"
+            cg,host=verify(cid,image,repo,name,identity,setup_end)
             host["floors"]=floors(repo)
             left(setup_end)
             stage="work"
@@ -255,7 +302,7 @@ def run_worker(repo, reviewed_sha, image, job_start):
                 left(work_end)
                 host["floors"]=floors(repo)
                 if cg.exists():
-                    host["sample"]=sample(cg)
+                    host["lastLiveSample"]=sample(cg)
                 if not sel.select(min(0.5,left(work_end))):
                     if p.poll() is not None:
                         raise ValueError("worker_missing_evidence")
@@ -266,29 +313,70 @@ def run_worker(repo, reviewed_sha, image, job_start):
                 data.extend(chunk)
                 if len(data)>CAP:
                     raise ValueError("worker_output_cap")
-            if p.wait(timeout=left(work_end)):
-                raise ValueError("worker_exit")
+            client_exit=p.wait(timeout=left(work_end))
             lines=bytes(data).splitlines()
             if len(lines)!=2:
                 raise ValueError("worker_report_count")
             final=json.loads(lines[1])
-            if final.get("candidateCommit")!=reviewed_sha or final.get("metadataRevalidated") is not True:
+            if not isinstance(final,dict):
+                raise ValueError("worker_report_format")
+            state=inspect_state(cid,work_end)["State"]
+            final_state={key:state[key] for key in ("Running","ExitCode","OOMKilled","Dead")}
+            if final.get("status")=="incomplete":
+                result={"status":"incomplete","stage":"worker_report","worker":final}
+            elif (client_exit or final_state["Running"] or final_state["Dead"]
+                  or final_state["ExitCode"]!=0 or final_state["OOMKilled"]):
+                raise ValueError("worker_exit_or_oom")
+            elif final.get("candidateCommit")!=reviewed_sha or final.get("metadataRevalidated") is not True:
                 raise ValueError("worker_report_identity")
-            result={"status":"worker_finished_pending_outer_cleanup","worker":final,"host":host}
+            else:
+                result={"status":"worker_finished_pending_outer_cleanup","worker":final}
     except Exception as exc:
-        result={"status":"incomplete","stage":stage,"failureType":type(exc).__name__}
+        result={"status":"incomplete","stage":stage,**failure(exc)}
     finally:
+        # Preserve identity on a failed mount/namespace/control check as well
+        # as a failed observation. Never infer final peak from a live sample.
+        if cg is None and identity.get("cgroup"):
+            cg=Path(identity["cgroup"])
+        if cid and final_state is None:
+            try:
+                info=inspect_state(cid,cleanup_end)
+                state=info["State"]
+                final_state={key:state[key] for key in ("Running","ExitCode","OOMKilled","Dead")}
+                if state["Running"] and cg is None:
+                    remember_identity(info,cid,identity)
+                    cg=Path(identity["cgroup"])
+            except Exception as exc:
+                host["finalInspectionFailure"]=failure(exc)
+        if cg is not None and cg.exists():
+            try:
+                host["lastPreCleanupSample"]=sample(cg)
+            except Exception as exc:
+                host["finalSampleFailure"]=failure(exc)
+                result["status"]="incomplete"
         try:
             evidence=cleanup(name,cid,cg,cleanup_end)
+        except Exception as exc:
+            evidence={"status":"unproved",**failure(exc)}
+            result["status"]="incomplete"
         finally:
             if p is not None:
-                if p.poll() is None:
-                    p.kill()
-                    p.wait(timeout=2)
-                if not p.stdin.closed:
-                    p.stdin.close()
-                p.stdout.close()
+                try:
+                    if p.poll() is None:
+                        p.kill()
+                        p.wait(timeout=2)
+                    if not p.stdin.closed:
+                        p.stdin.close()
+                    p.stdout.close()
+                except Exception as exc:
+                    host["clientCleanupFailure"]=failure(exc)
+                    result["status"]="incomplete"
+    result["host"]=host
+    result["identity"]=identity
+    result["dockerStateBeforeCleanup"]=final_state
     result["workerCleanup"]=evidence
+    if not evidence.get("ownedContainerAbsent") or not evidence.get("cgroupIdentified"):
+        result["status"]="incomplete"
     result["qualifiedCases"]=0
     result["automaticRoutingCredit"]=0
     return result

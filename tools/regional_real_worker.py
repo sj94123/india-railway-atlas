@@ -172,8 +172,20 @@ def main():
         emit(evidence)
         return 0
     except Exception as exc:
+        # Report only scoped machine-readable reasons, never raw URL/proxy
+        # values or tracebacks from live requests.
+        code = str(exc)
+        failure = {"failureType": type(exc).__name__}
+        if isinstance(exc, (ValueError, TimeoutError)) and re.fullmatch(r"[a-z][a-z0-9_]{0,79}", code):
+            failure["failureCode"] = code
+        if isinstance(exc, urllib.error.URLError):
+            failure["networkReasonType"] = type(exc.reason).__name__
+            if isinstance(exc.reason, OSError):
+                failure["networkErrno"] = exc.reason.errno
+        elif isinstance(exc, OSError):
+            failure["errno"] = exc.errno
         emit({"schema": "regional-real-worker-v1", "status": "incomplete",
-              "stage": stage, "failureType": type(exc).__name__,
+              "stage": stage, **failure,
               "passes": passes.evidence() if passes else None,
               "qualifiedCases": 0, "automaticRoutingCredit": 0,
               "requiresOuterCleanupEvidence": True})
