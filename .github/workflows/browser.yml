@@ -20,7 +20,7 @@ on:
     inputs:
       mode:
         type: choice
-        options: [test, ephemeral, regional-metadata-90]
+        options: [test, ephemeral, regional-metadata-diagnostic-92]
         default: test
       source_name:
         description: 'Exact dated Geofabrik PBF filename (ephemeral or regional metadata)'
@@ -255,9 +255,9 @@ jobs:
           echo "Ephemeral validation only: no deployable bundle retained or uploaded."
           df -h "$RUNNER_TEMP"
 
-  regional_metadata_90:
+  regional_metadata_diagnostic_92:
     # Preparation only: dispatch requires separate lead approval. No PBF GET.
-    if: github.event.repository.private == false && github.event_name == 'workflow_dispatch' && inputs.mode == 'regional-metadata-90' && github.ref == 'refs/heads/dev-regional-diagnostic-90'
+    if: github.event.repository.private == false && github.event_name == 'workflow_dispatch' && inputs.mode == 'regional-metadata-diagnostic-92' && github.ref == 'refs/heads/dev-regional-metadata-diagnostic-92'
     runs-on: ubuntu-24.04
     timeout-minutes: 2
     concurrency:
@@ -283,7 +283,7 @@ jobs:
           test "$SOURCE_NAME" = central-zone-261215.osm.pbf
           test "$FREE_STORAGE" = false
           test "$EPHEMERAL_REVIEW" = false
-          python -c 'import json; assert json.load(open("vercel.json"))["git"]["deploymentEnabled"]["dev-regional-diagnostic-90"] is False'
+          python -c 'import json; assert json.load(open("vercel.json"))["git"]["deploymentEnabled"]["dev-regional-metadata-diagnostic-92"] is False'
       - name: Offline metadata protocol negative controls
         run: timeout --kill-after=2s 10s python -m unittest discover -s tests -p test_regional_metadata_90.py -v
       - name: One exact dated PBF HEAD and one named checksum GET

@@ -2,6 +2,11 @@
 import importlib.util
 import pathlib
 import unittest
+import contextlib
+import io
+import json
+import runpy
+from unittest.mock import patch
 
 path = pathlib.Path(__file__).resolve().parents[1] / "tools" / "regional_metadata_90.py"
 spec = importlib.util.spec_from_file_location("regional_metadata_90", path)
@@ -93,5 +98,39 @@ class MetadataTests(unittest.TestCase):
         t=Transport()
         with self.assertRaises(ValueError): m.request("GET",m.PATH,m.PBF_CAP,t)
         self.assertEqual(t.calls,[])
+    def test_entry_point_stage_and_status(self):
+        # Run the real __main__ guard with only an injected offline transport.
+        for responses, stage, reason, status, calls in (
+            ([Response(1,status=404)], "pbf_head", "http_status", 404, 1),
+            ([Response(1),Response(1,status=404)], "checksum_get", "http_status", 404, 2),
+            ([Response(1),Response(4,b"oops")], "checksum_parse", "named_checksum", None, 2),
+        ):
+            with self.subTest(stage=stage):
+                transport = Transport(*responses)
+                output = io.StringIO()
+                with patch("http.client.HTTPSConnection", transport), contextlib.redirect_stdout(output):
+                    with self.assertRaises(SystemExit) as exit:
+                        runpy.run_path(str(path), run_name="__main__")
+                self.assertEqual(exit.exception.code, 1)
+                lines = output.getvalue().splitlines()
+                self.assertEqual(lines[0], "REGIONAL_METADATA_92 entry; bulk disabled")
+                self.assertEqual(len(lines), 2)
+                expected = {"stage":stage, "reason":reason, "bulkAuthorized":False}
+                if status is not None:
+                    expected["httpStatus"] = status
+                self.assertEqual(json.loads(lines[1].removeprefix("REGIONAL_METADATA_92 failure ")), expected)
+                self.assertEqual(len(transport.calls), calls)
+                self.assertEqual(responses[0].reads, [])
+
+    def test_transport_exception_is_sanitized(self):
+        def bad_factory(*args, **kwargs):
+            raise OSError("private remote diagnostic token")
+        output = io.StringIO()
+        with patch("http.client.HTTPSConnection", bad_factory), contextlib.redirect_stdout(output):
+            self.assertEqual(m.main(),1)
+        self.assertNotIn("private remote", output.getvalue())
+        self.assertEqual(json.loads(output.getvalue().splitlines()[1].removeprefix("REGIONAL_METADATA_92 failure ")),
+                         {"stage":"pbf_head","reason":"network","bulkAuthorized":False})
+
 if __name__ == "__main__":
     unittest.main()
