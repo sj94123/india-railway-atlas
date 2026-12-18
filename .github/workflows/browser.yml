@@ -20,7 +20,7 @@ on:
     inputs:
       mode:
         type: choice
-        options: [test, ephemeral, regional-metadata-90, regional-fixture-93]
+        options: [test, ephemeral, regional-metadata-90, regional-fixture-93, regional-capability-95]
         default: test
       source_name:
         description: 'Exact dated Geofabrik PBF filename (ephemeral or regional metadata)'
@@ -31,6 +31,10 @@ on:
         default: false
       ephemeral_review_confirmed:
         description: 'Lead separately approved log-only validation; no recoverable bundle'
+        type: boolean
+        default: false
+      capability_review_confirmed:
+        description: 'Lead reviewed exact SHA for network-none capability only (no transfer)'
         type: boolean
         default: false
       candidate_sha:
@@ -337,3 +341,87 @@ jobs:
         if: always()
         run: |
           find "$RUNNER_TEMP" -maxdepth 1 -type d -name 'regional-fixture-93.*' -exec rm -rf -- {} +
+
+
+  regional_capability_95:
+    # Capability only. No real release, PBF/provider access, artifact or deploy.
+    # Public standard GitHub-hosted runner only; do not spend private minutes.
+    if: github.event.repository.private == false && github.event_name == 'workflow_dispatch' && inputs.mode == 'regional-capability-95'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 26
+    concurrency:
+      group: railway-candidate-staging
+      cancel-in-progress: false
+    env:
+      CAP_ROOT: ${{ runner.temp }}/atlas-capability-${{ github.run_id }}-${{ github.run_attempt }}
+    steps:
+      - name: Fail closed before checkout on wrong branch, SHA, mode or approval
+        env:
+          REVIEW_SHA: ${{ inputs.candidate_sha }}
+          SOURCE_NAME: ${{ inputs.source_name }}
+          FREE_STORAGE: ${{ inputs.free_storage_confirmed }}
+          EPHEMERAL_REVIEW: ${{ inputs.ephemeral_review_confirmed }}
+          CAPABILITY_REVIEW: ${{ inputs.capability_review_confirmed }}
+        run: |
+          set -euo pipefail
+          test "$GITHUB_EVENT_NAME" = workflow_dispatch
+          test "$GITHUB_REF" = refs/heads/dev-regional-capability-95
+          test "$GITHUB_RUN_ATTEMPT" = 1
+          [[ "$REVIEW_SHA" =~ ^[a-f0-9]{40}$ ]]
+          test "$REVIEW_SHA" = "$GITHUB_SHA"
+          test -z "$SOURCE_NAME"
+          test "$FREE_STORAGE" = false
+          test "$EPHEMERAL_REVIEW" = false
+          test "$CAPABILITY_REVIEW" = true
+          umask 077
+          mkdir -- "$CAP_ROOT"
+          python -c 'import time; print(time.monotonic())' > "$CAP_ROOT/job-start"
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Exact revision, branch deployment guard, host floors and actual imports
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test -z "$(git status --porcelain --untracked-files=all)"
+          python -c 'import json; assert json.load(open("vercel.json"))["git"]["deploymentEnabled"]["dev-regional-capability-95"] is False'
+          PYTHONPATH=tools python -c 'from regional_real_host import floors; print(floors("."))'
+          PYTHONDONTWRITEBYTECODE=1 timeout --kill-after=2s 35s python tests/test_regional_capability.py -v
+          PYTHONDONTWRITEBYTECODE=1 timeout --kill-after=2s 25s python tools/test_regional_real_gate_draft.py -v
+          PYTHONDONTWRITEBYTECODE=1 timeout --kill-after=2s 25s python tools/test_regional_real_supervisor.py -v
+      - name: Prepare allowlisted source and pinned dependency image within setup deadline
+        run: |
+          set -euo pipefail
+          # Mount only exact tracked source/fixture files, not .git, data or environment.
+          mkdir -m 755 -- "$CAP_ROOT/source"
+          git archive "$GITHUB_SHA" \
+            scripts/filter_railway.py \
+            tools/regional_real_worker.py tools/regional_real_scan.py \
+            tools/regional_real_gate_draft.py tools/regional_scanner_91.py \
+            tools/regional_real_supervisor.py tools/regional_metadata_90.py \
+            tools/regional_containment_preflight.py tools/test_regional_scanner_91.py \
+            tests/test_filter_railway.py tests/test_regional_fixture_93.py \
+            | tar -x -C "$CAP_ROOT/source"
+          PYTHONPATH=tools python -c 'from regional_real_host import floors; print(floors("."))'
+          # Dependency-only image build; public runner-local, no retained cache or
+          # uploaded files. Do not retry a failed or timed-out build.
+          seconds="$(python -c 'import sys,time; print(max(0,int(float(open(sys.argv[1]).read())+360-time.monotonic())))' "$CAP_ROOT/job-start")"
+          test "$seconds" -gt 15
+          timeout --kill-after=3s "$((seconds-10))"s docker build --quiet --no-cache --pull=false \
+            --iidfile "$CAP_ROOT/image-id" tools/regional-container
+          PYTHONPATH=tools python -c 'from regional_real_host import floors; print(floors("."))'
+      - name: Network-none live controls with separate supervising process
+        run: |
+          set -euo pipefail
+          python tools/regional_capability.py supervise "$CAP_ROOT" "$CAP_ROOT/source" "$GITHUB_SHA" "$(cat "$CAP_ROOT/job-start")"
+      - name: Independently verify scoped cleanup even after control failure
+        if: always()
+        run: |
+          set -euo pipefail
+          if test -f "$CAP_ROOT/job-start" && test -d "$CAP_ROOT/source"; then
+            python tools/regional_capability.py cleanup "$CAP_ROOT" "$CAP_ROOT/source" "$GITHUB_SHA" "$(cat "$CAP_ROOT/job-start")"
+          else
+            echo "Capability container operations not reached; no transfer or acceptance."
+          fi
+          echo "Capability only: zero station qualification, zero routing credit, no artifacts or deployment."
