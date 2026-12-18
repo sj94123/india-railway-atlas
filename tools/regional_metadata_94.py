@@ -16,6 +16,8 @@ PREFIX = "REGIONAL_METADATA_94"
 
 class NoRedirect(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl):
+        if fp is not None:
+            fp.close()
         raise DiagnosticFailure("http_status", status=code)
 
 

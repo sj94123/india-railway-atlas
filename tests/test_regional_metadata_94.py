@@ -65,8 +65,10 @@ class AlternativeTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             m.request("GET",m.PATH,m.PBF_CAP,opener)
         self.assertEqual(opener.calls, [])
+        redirect_body = io.BytesIO(b"do not read")
         with self.assertRaises(m.DiagnosticFailure):
-            m.NoRedirect().redirect_request(None,None,302,None,None,"https://other.invalid/")
+            m.NoRedirect().redirect_request(None,redirect_body,302,None,None,"https://other.invalid/")
+        self.assertTrue(redirect_body.closed)
         self.assertEqual(m.proxy_policy({}), {})
         self.assertEqual(m.proxy_policy({"https":"http://proxy.invalid:8080","http":"ignored"}),
                          {"https":"http://proxy.invalid:8080"})
