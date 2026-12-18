@@ -5,7 +5,8 @@
       "dev-fresh-ephemeral-87": false,
       "dev-association-remediation-88": false,
       "dev-regional-diagnostic-90": false,
-      "dev-regional-metadata-diagnostic-92": false
+      "dev-regional-metadata-diagnostic-92": false,
+      "dev-regional-metadata-transport-94": false
     }
   }
 }
