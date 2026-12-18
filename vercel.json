@@ -7,7 +7,8 @@
       "dev-regional-diagnostic-90": false,
       "dev-regional-scanner-91": false,
       "dev-regional-fixture-93": false,
-      "dev-regional-real-gate-draft": false
+      "dev-regional-real-gate-draft": false,
+      "dev-regional-capability-95": false
     }
   }
 }
