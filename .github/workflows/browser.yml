@@ -20,10 +20,10 @@ on:
     inputs:
       mode:
         type: choice
-        options: [test, ephemeral]
+        options: [test, ephemeral, regional-metadata-90]
         default: test
       source_name:
-        description: 'Exact dated Geofabrik India PBF filename (ephemeral only)'
+        description: 'Exact dated Geofabrik PBF filename (ephemeral or regional metadata)'
         type: string
       free_storage_confirmed:
         description: 'Must remain false: this branch cannot upload artifacts or caches'
@@ -34,7 +34,7 @@ on:
         type: boolean
         default: false
       candidate_sha:
-        description: 'Exact reviewed candidate commit (ephemeral only)'
+        description: 'Exact reviewed candidate commit (ephemeral or regional metadata)'
         type: string
 permissions:
   contents: read
@@ -254,3 +254,37 @@ jobs:
           rm -f -- "$RUNNER_TEMP/india-261215.osm.pbf" "$RUNNER_TEMP/india-261215.osm.pbf.part" "$RUNNER_TEMP/provider.md5" "$RUNNER_TEMP/provider.md5.part"
           echo "Ephemeral validation only: no deployable bundle retained or uploaded."
           df -h "$RUNNER_TEMP"
+
+  regional_metadata_90:
+    # Preparation only: dispatch requires separate lead approval. No PBF GET.
+    if: github.event.repository.private == false && github.event_name == 'workflow_dispatch' && inputs.mode == 'regional-metadata-90' && github.ref == 'refs/heads/dev-regional-diagnostic-90'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 2
+    concurrency:
+      group: railway-candidate-staging
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Verify reviewed metadata-only revision and source
+        env:
+          REVIEW_SHA: ${{ inputs.candidate_sha }}
+          SOURCE_NAME: ${{ inputs.source_name }}
+          FREE_STORAGE: ${{ inputs.free_storage_confirmed }}
+          EPHEMERAL_REVIEW: ${{ inputs.ephemeral_review_confirmed }}
+        run: |
+          set -euo pipefail
+          test "$GITHUB_RUN_ATTEMPT" = 1
+          [[ "$REVIEW_SHA" =~ ^[a-f0-9]{40}$ ]]
+          test "$REVIEW_SHA" = "$GITHUB_SHA"
+          test "$REVIEW_SHA" = "$(git rev-parse HEAD)"
+          test "$SOURCE_NAME" = central-zone-261215.osm.pbf
+          test "$FREE_STORAGE" = false
+          test "$EPHEMERAL_REVIEW" = false
+          python -c 'import json; assert json.load(open("vercel.json"))["git"]["deploymentEnabled"]["dev-regional-diagnostic-90"] is False'
+      - name: Offline metadata protocol negative controls
+        run: timeout --kill-after=2s 10s python -m unittest discover -s tests -p test_regional_metadata_90.py -v
+      - name: One exact dated PBF HEAD and one named checksum GET
+        run: timeout --kill-after=2s 40s python tools/regional_metadata_90.py
