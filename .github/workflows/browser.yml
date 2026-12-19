@@ -410,11 +410,16 @@ jobs:
           # uploaded files. Do not retry a failed or timed-out build.
           seconds="$(python -c 'import sys,time; print(max(0,int(float(open(sys.argv[1]).read())+360-time.monotonic())))' "$CAP_ROOT/job-start")"
           test "$seconds" -gt 15
-          if timeout --kill-after=3s "$((seconds-10))"s docker build --quiet --no-cache --pull=false \
-            --iidfile "$CAP_ROOT/image-id" tools/regional-container; then
+          # Bound runner-local log growth to 1 MiB; emit at most 64 KiB.
+          # A timeout/log limit is a failed build, not proof daemon work ceased.
+          rc=0
+          (ulimit -f 1024; exec timeout --kill-after=3s "$((seconds-10))"s docker build --progress=plain --no-cache --pull=false \
+            --iidfile "$CAP_ROOT/image-id" tools/regional-container) > "$CAP_ROOT/dependency-build.log" 2>&1 || rc=$?
+          tail -c 65536 "$CAP_ROOT/dependency-build.log"
+          rm -f -- "$CAP_ROOT/dependency-build.log"
+          if test "$rc" -eq 0; then
             echo "Dependency build returned successfully; exact image inspection still required."
           else
-            rc=$?
             echo "::error::Dependency build failed (exit $rc); daemon build state unknown. No retry or transfer."
             exit "$rc"
           fi
