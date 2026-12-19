@@ -263,6 +263,21 @@ const station=(p,ref)=>({id:p[0],osm_type:'node',lat:p[1],lon:p[2],tags:{railway
     await page.locator('#toggle').tap();assert.equal(await page.locator('#panel').isVisible(),true);
     assert.notEqual(await selects.nth(0).inputValue(),'');
     assert.equal(await page.evaluate(()=>document.activeElement===document.querySelector('#routeChoices select')),true);
+    // Invalidate the pending track choice through an actual map-side control.
+    await page.getByRole('button',{name:'Inspect selected track on map'}).nth(0).tap();
+    await page.locator('#tapMode').selectOption('segment');
+    assert.equal(await selects.count(),0);
+    await page.locator('#toggle').tap();
+    assert.equal(await page.locator('#panel').isVisible(),true);
+    assert.equal(await page.locator('#toggle').getAttribute('aria-expanded'),'true');
+    assert.equal(await page.evaluate(()=>document.activeElement===document.querySelector('#toggle')),true);
+    await page.locator('#tapMode').selectOption('section');
+    await page.locator('#routeForm button.primary').click();
+    await confirm.waitFor();
+    assert.equal(await selects.count(),2);
+    assert.equal(await selects.nth(0).inputValue(),'');
+    assert.equal(await confirm.isDisabled(),true);
+    await choose(0,'501:0:0');
    }
    await choose(1,'502:0:0');assert.equal(await confirm.isEnabled(),true);
    await confirm.click();
