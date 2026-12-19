@@ -390,6 +390,7 @@ jobs:
           python -c 'import json; assert json.load(open("vercel.json"))["git"]["deploymentEnabled"]["dev-regional-capability-95"] is False'
           PYTHONPATH=tools python -c 'from regional_real_host import floors; print(floors("."))'
           PYTHONDONTWRITEBYTECODE=1 timeout --kill-after=2s 35s python tests/test_regional_capability.py -v
+          PYTHONDONTWRITEBYTECODE=1 timeout --kill-after=2s 25s python tests/test_regional_ca_bootstrap.py -v
           PYTHONDONTWRITEBYTECODE=1 timeout --kill-after=2s 25s python tools/test_regional_real_gate_draft.py -v
           PYTHONDONTWRITEBYTECODE=1 timeout --kill-after=2s 25s python tools/test_regional_real_supervisor.py -v
       - name: Prepare allowlisted source and pinned dependency image within setup deadline
@@ -406,15 +407,28 @@ jobs:
             tests/test_filter_railway.py tests/test_regional_fixture_93.py \
             | tar -x -C "$CAP_ROOT/source"
           PYTHONPATH=tools python -c 'from regional_real_host import floors; print(floors("."))'
-          # Dependency-only image build; public runner-local, no retained cache or
-          # uploaded files. Do not retry a failed or timed-out build.
-          seconds="$(python -c 'import sys,time; print(max(0,int(float(open(sys.argv[1]).read())+360-time.monotonic())))' "$CAP_ROOT/job-start")"
+          # Dependency-only image build; public runner-local. The CA acquisition
+          # uses a bounded signed metadata chain, never the host's CA bundle.
+          mkdir -m 755 -- "$CAP_ROOT/dependency-context"
+          mkdir -m 700 -- "$CAP_ROOT/bootstrap-work"
+          trap 'rm -rf -- "$CAP_ROOT/dependency-context" "$CAP_ROOT/bootstrap-work"' EXIT
+          git archive "$GITHUB_SHA" tools/regional-container/Dockerfile \
+            tools/regional-container/install-snapshot.sh tools/regional-container/regional-wheel.lock \
+            | tar -x --strip-components=2 -C "$CAP_ROOT/dependency-context"
+          # Preserve the original 360s absolute setup deadline, reserve >=120s
+          # for the Docker build, and cap the bootstrap alone at 90s.
+          deadline="$(python -c 'import sys,time; print(min(time.monotonic()+90,float(open(sys.argv[1]).read())+230))' "$CAP_ROOT/job-start")"
+          seconds="$(python -c 'import sys,time; print(int(float(sys.argv[1])-time.monotonic()))' "$deadline")"
           test "$seconds" -gt 15
+          timeout --kill-after=2s "${seconds}s" python tools/regional_ca_bootstrap.py \
+            "$CAP_ROOT/dependency-context" "$CAP_ROOT/bootstrap-work" "$deadline"
+          seconds="$(python -c 'import sys,time; print(max(0,int(float(open(sys.argv[1]).read())+360-time.monotonic())))' "$CAP_ROOT/job-start")"
+          test "$seconds" -gt 120
           # Bound runner-local log growth to 1 MiB; emit at most 64 KiB.
           # A timeout/log limit is a failed build, not proof daemon work ceased.
           rc=0
           (ulimit -f 1024; exec timeout --kill-after=3s "$((seconds-10))"s docker build --progress=plain --no-cache --pull=false \
-            --iidfile "$CAP_ROOT/image-id" tools/regional-container) > "$CAP_ROOT/dependency-build.log" 2>&1 || rc=$?
+            --iidfile "$CAP_ROOT/image-id" "$CAP_ROOT/dependency-context") > "$CAP_ROOT/dependency-build.log" 2>&1 || rc=$?
           tail -c 65536 "$CAP_ROOT/dependency-build.log"
           rm -f -- "$CAP_ROOT/dependency-build.log"
           if test "$rc" -eq 0; then
@@ -433,6 +447,7 @@ jobs:
         run: |
           set -euo pipefail
           if test -n "${CAP_ROOT:-}" && test -f "$CAP_ROOT/job-start" && test -d "$CAP_ROOT/source"; then
+            rm -rf -- "$CAP_ROOT/dependency-context" "$CAP_ROOT/bootstrap-work"
             python tools/regional_capability.py cleanup "$CAP_ROOT" "$CAP_ROOT/source" "$GITHUB_SHA" "$(cat "$CAP_ROOT/job-start")"
           else
             echo "Capability container operations not reached; no transfer or acceptance."
