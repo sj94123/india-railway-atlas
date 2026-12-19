@@ -184,8 +184,9 @@ def verify_containment(state, image, repo, path, deadline):
 def cleanup_owned(state, deadline):
     """Target only this job's owned container; never assert uncertain create.
 
-    Caller must terminate/reap its Docker client before invoking. Recheck the
-    exact scoped label across a quiet interval. A client timeout is *not*
+    Caller should terminate/reap its Docker client before invoking; if that
+    fails, independently scoped removal is still attempted but cannot pass.
+    Recheck the exact scoped label across a quiet interval. A client timeout is *not*
     proof that the daemon cannot finish a late create/start; report incomplete
     when create was unacknowledged even if all observations are empty.
     """
@@ -373,32 +374,45 @@ def stop_group(journal, deadline):
         time.sleep(min(0.1, left(deadline)))
 
 
-def live_case(case, directory, repo, sha, image, job_start):
+def case_deadlines(case, job_start, case_start):
+    work_end = job_start + SETUP + WORK
+    if not job_start <= case_start < work_end or case not in CASES:
+        raise ValueError("capability_case_clock")
+    end = min(work_end, case_start + (205 if case == "fixture" else 55))
+    return end, min(work_end, end + 30)
+
+
+def capability_worker_arguments(repo, sha, image, job_start, case_start, name):
+    case_deadlines("wrong-token", job_start, case_start)
+    args = worker_arguments(repo, sha, image, case_start, name)
+    args[args.index("--network") + 1] = "none"
+    return args
+
+
+def live_case(case, directory, repo, sha, image, job_start, case_start):
     path = directory / "identity.json"
     stage = "initial"
     client = None
-    setup_end = job_start + SETUP
-    work_end = setup_end + WORK
+    control_end, _ = case_deadlines(case, job_start, case_start)
     state = {"schema": SCHEMA, "name": "atlas-capability-" + uuid.uuid4().hex,
              "createState": "never-attempted", "startState": "never-attempted"}
     try:
         # Wait until the separate supervising process has recorded our exact
         # PID/session/start identity. No Docker calls before that handshake.
         while not (directory / "launcher.json").is_file():
-            time.sleep(min(0.05, left(setup_end)))
+            time.sleep(min(0.05, left(control_end)))
         if json.loads((directory / "launcher.json").read_text()) != proc_identity(os.getpid()):
             raise ValueError("launcher_journal_mismatch")
         atomic_identity(path, state)
         stage = "host_floors_before_create"
         floors(repo)
-        args = worker_arguments(repo, sha, image, job_start, state["name"])
-        args[args.index("--network") + 1] = "none"
+        args = capability_worker_arguments(repo, sha, image, job_start, case_start, state["name"])
         if case == "fixture":
             args = args[:args.index(image)] + [image, "/opt/atlas/bin/python", "-u", "-c", FIXTURE_CODE]
         stage = "docker_create"
         state["createState"] = "uncertain"
         atomic_identity(path, state)
-        cid = docker(args, setup_end).decode("ascii").strip()
+        cid = docker(args, control_end).decode("ascii").strip()
         if not CID.fullmatch(cid):
             raise ValueError("container_id")
         state.update(containerId=cid, createState="acknowledged")
@@ -412,10 +426,10 @@ def live_case(case, directory, repo, sha, image, job_start):
                                   stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                   stderr=subprocess.STDOUT)
         stage = "worker_preflight_line"
-        first, tail = bounded_output(client, min(setup_end, time.monotonic()+25), first_line=True)
+        first, tail = bounded_output(client, min(control_end, time.monotonic()+25), first_line=True)
         obs = json.loads(first)
         stage = "start_ack_inspection"
-        info = require_owned(cid, state["name"], setup_end)
+        info = require_owned(cid, state["name"], control_end)
         if not info["State"]["Running"] or info["State"]["Pid"] <= 0:
             raise ValueError("start_unacknowledged")
         state["startState"] = "acknowledged"
@@ -436,14 +450,14 @@ def live_case(case, directory, repo, sha, image, job_start):
             # Preserve the live worker for the supervisor to identify its
             # cgroup independently. No token can be sent in this path.
             while True:
-                time.sleep(min(0.5, left(work_end)))
+                time.sleep(min(0.5, left(control_end)))
         stage = "host_containment"
-        host = verify_containment(state, image, repo, path, setup_end)
+        host = verify_containment(state, image, repo, path, control_end)
         if case == "watchdog":
             atomic_json(directory / "ready.json", host)
             # No token or normal exit: external watchdog must kill our group.
             while True:
-                time.sleep(min(0.5, left(work_end)))
+                time.sleep(min(0.5, left(control_end)))
         stage = "control_input"
         if case == "fixture":
             client.stdin.write(b"CAPABILITY_FIXTURE_ONLY\n")
@@ -451,10 +465,10 @@ def live_case(case, directory, repo, sha, image, job_start):
             client.stdin.write(b"INVALID_CAPABILITY_TOKEN\n")
         client.stdin.close()
         stage = "control_report"
-        raw = bounded_output(client, min(work_end, time.monotonic() + (180 if case == "fixture" else 20)))
-        exit_code = client.wait(timeout=left(work_end))
+        raw = bounded_output(client, min(control_end, time.monotonic() + (180 if case == "fixture" else 20)))
+        exit_code = client.wait(timeout=left(control_end))
         final = json.loads(raw.splitlines()[-1])
-        runtime = require_owned(cid, state["name"], work_end)["State"]
+        runtime = require_owned(cid, state["name"], control_end)["State"]
         if runtime["Running"] or runtime["OOMKilled"] or runtime["Dead"]:
             raise ValueError("control_runtime")
         if case == "fixture":
@@ -488,12 +502,32 @@ def live_case(case, directory, repo, sha, image, job_start):
 
 def cleanup_case(directory, deadline):
     journal_path = directory / "launcher.json"
+    fault_path = directory / "launcher-cleanup-fault.json"
+    group_error = None
     if journal_path.is_file():
-        stop_group(json.loads(journal_path.read_text()), deadline)
+        try:
+            stop_group(json.loads(journal_path.read_text()),
+                       min(deadline, time.monotonic() + 5))
+        except Exception as exc:
+            group_error = failure(exc)
+            try:
+                atomic_json(fault_path, group_error)
+            except Exception as journal_exc:
+                group_error["journalError"] = failure(journal_exc)
+    if fault_path.is_file() and group_error is None:
+        group_error = json.loads(fault_path.read_text())
     identity_path = directory / "identity.json"
-    if not identity_path.is_file():
-        return {"status":"not-attempted","transferAuthorized":False}
-    return cleanup_owned(json.loads(identity_path.read_text()), deadline)
+    try:
+        if identity_path.is_file():
+            result = cleanup_owned(json.loads(identity_path.read_text()), deadline)
+        else:
+            result = {"status":"not-attempted","transferAuthorized":False}
+    except Exception as exc:
+        result = {"status":"incomplete","containerCleanupError":failure(exc),
+                  "transferAuthorized":False}
+    if group_error is not None:
+        result.update(status="incomplete", launcherCleanupError=group_error)
+    return result
 
 
 def supervise_case(case, root, repo, sha, image, job_start):
@@ -503,12 +537,12 @@ def supervise_case(case, root, repo, sha, image, job_start):
     killed_by_watchdog = False
     recovered_fault = None
     result = {"case":case, "status":"incomplete"}
-    end = min(job_start + SETUP + WORK, time.monotonic() + (205 if case == "fixture" else 55))
-    cleanup_end = min(job_start + SETUP + WORK + CLEANUP, end+30)
+    case_start = time.monotonic()
+    end, cleanup_end = case_deadlines(case, job_start, case_start)
     try:
         with (directory / "launcher.log").open("xb") as log:
             proc = subprocess.Popen([sys.executable, __file__, "child", str(root), str(repo),
-                                     sha, str(job_start), case, image],
+                                     sha, str(job_start), case, image, str(case_start)],
                                     stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT,
                                     start_new_session=True)
             journal = proc_identity(proc.pid)
@@ -542,7 +576,7 @@ def supervise_case(case, root, repo, sha, image, job_start):
                     time.sleep(min(0.25, left(end)))
                     if proc.poll() is not None:
                         raise ValueError("watchdog_worker_exited_early")
-                    stop_group(journal, cleanup_end)
+                    stop_group(journal, min(end, time.monotonic() + 5))
                     killed_by_watchdog = True
                     break
                 time.sleep(min(0.1, left(end)))
@@ -572,13 +606,20 @@ def supervise_case(case, root, repo, sha, image, job_start):
         result = {"case":case,"status":"incomplete","stage":"outer_watchdog",**failure(exc)}
     finally:
         try:
-            if proc is not None and proc.poll() is None:
-                # The new session belongs to this direct child; kill and reap
-                # before inspecting or removing any daemon-owned resource.
-                os.killpg(proc.pid, signal.SIGKILL)
-                proc.wait(timeout=left(cleanup_end))
+            # No Docker calls are possible before the launcher handshake.
+            if proc is not None and proc.poll() is None and not (directory / "launcher.json").is_file():
+                try:
+                    proc.kill()
+                    proc.wait(timeout=left(cleanup_end))
+                except Exception as exc:
+                    atomic_json(directory / "launcher-cleanup-fault.json", failure(exc))
             evidence = cleanup_case(directory, cleanup_end)
             result["cleanup"] = evidence
+            if proc is not None:
+                try:
+                    proc.wait(timeout=left(cleanup_end))
+                except Exception as exc:
+                    evidence.update(status="incomplete", launcherReapError=failure(exc))
             if evidence.get("status") != "observed-cleanup":
                 result["status"] = "incomplete"
         except Exception as exc:
@@ -596,6 +637,7 @@ def main():
     parser.add_argument("job_start", type=float)
     parser.add_argument("case", nargs="?", choices=CASES)
     parser.add_argument("image", nargs="?")
+    parser.add_argument("case_start", nargs="?", type=float)
     args = parser.parse_args()
     root = args.root.resolve(strict=True)
     repo = args.repo.resolve(strict=True)
@@ -606,9 +648,12 @@ def main():
             or root.name != "atlas-capability-"+os.environ["GITHUB_RUN_ID"]+"-"+os.environ["GITHUB_RUN_ATTEMPT"]):
         raise ValueError("capability_cli_scope")
     if args.mode == "child":
-        if not args.case or not IMAGE.fullmatch(args.image or ""):
+        if not args.case or not IMAGE.fullmatch(args.image or "") or args.case_start is None:
             raise ValueError("capability_child_inputs")
-        return live_case(args.case, root / args.case, repo, args.sha, args.image, args.job_start)
+        if args.case_start > time.monotonic():
+            raise ValueError("capability_future_case_clock")
+        return live_case(args.case, root / args.case, repo, args.sha, args.image,
+                         args.job_start, args.case_start)
     if args.mode == "cleanup":
         reports = {}
         for case in CASES:
@@ -633,7 +678,7 @@ def main():
         report["imageId"] = image
         for case in CASES:
             stage = case
-            left(args.job_start+SETUP)
+            left(args.job_start+SETUP+WORK)
             result = supervise_case(case, root, repo, args.sha, image, args.job_start)
             report["cases"].append(result)
             if result["status"] != "passed":

@@ -114,5 +114,71 @@ class CapabilityControls(unittest.TestCase):
         self.assertGreater(observed["startTicks"], 0)
 
 
+    def test_case_clocks_after_setup_and_at_outer_boundary(self):
+        job = 1000.0
+        start = job + cap.SETUP + 10
+        self.assertEqual(cap.case_deadlines("wrong-token", job, start),
+                         (start + 55, start + 85))
+        self.assertEqual(cap.case_deadlines("fixture", job, start),
+                         (start + 205, start + 235))
+        outer = job + cap.SETUP + cap.WORK
+        self.assertEqual(cap.case_deadlines("fixture", job, outer - 5), (outer, outer))
+        with self.assertRaises(ValueError):
+            cap.case_deadlines("fixture", job, outer)
+        with self.assertRaises(ValueError):
+            cap.case_deadlines("fixture", job, job - 1)
+
+    def test_network_none_worker_clock_is_case_clock_not_outer(self):
+        job = 1000.0
+        start = job + cap.SETUP + 10
+        args = cap.capability_worker_arguments("/repo-source", "a"*40,
+                                               "sha256:"+"b"*64, job, start, NAME)
+        self.assertEqual(args[args.index("--job-start")+1], str(start))
+        self.assertEqual(args[args.index("--network")+1], "none")
+        ordinary = cap.worker_arguments("/repo-source", "a"*40,
+                                        "sha256:"+"b"*64, job, NAME)
+        self.assertEqual(ordinary[ordinary.index("--job-start")+1], str(job))
+        self.assertEqual(ordinary[ordinary.index("--network")+1], "bridge")
+
+    def test_group_failure_still_attempts_scoped_cleanup_and_stays_incomplete(self):
+        with tempfile.TemporaryDirectory() as root:
+            directory = Path(root)
+            cap.atomic_json(directory / "launcher.json", {"pid": 123})
+            cap.atomic_identity(directory / "identity.json", state())
+            deadline = time.monotonic() + 30
+            with patch.object(cap, "stop_group", side_effect=ValueError("pid_reused")) as stop, \
+                 patch.object(cap, "cleanup_owned", return_value={"status":"observed-cleanup",
+                              "transferAuthorized":False}) as clean:
+                result = cap.cleanup_case(directory, deadline)
+                clean.assert_called_once_with(state(), deadline)
+                self.assertLess(stop.call_args.args[1], deadline)
+            self.assertEqual(result["status"], "incomplete")
+            self.assertIn("launcherCleanupError", result)
+            with patch.object(cap, "stop_group"), \
+                 patch.object(cap, "cleanup_owned", return_value={"status":"observed-cleanup",
+                              "transferAuthorized":False}):
+                later = cap.cleanup_case(directory, deadline)
+            self.assertEqual(later["status"], "incomplete")
+            self.assertIn("launcherCleanupError", later)
+
+    def test_workflow_routes_capability_branch_or_mode_before_checkout(self):
+        workflow = (Path(__file__).resolve().parents[1] / ".github/workflows/browser.yml").read_text()
+        jobs = workflow.split("\njobs:\n", 1)[1]
+        import re
+        blocks = dict(re.findall(r"(?ms)^  (\w+):\n(.*?)(?=^  \w+:\n|\Z)", jobs))
+        for name in ("browser", "stage", "regional_metadata_90", "regional_fixture_93"):
+            condition = next(line for line in blocks[name].splitlines() if line.startswith("    if:"))
+            for predicate in ("github.ref != 'refs/heads/dev-regional-capability-95'",
+                              "github.head_ref != 'dev-regional-capability-95'",
+                              "inputs.mode != 'regional-capability-95'"):
+                self.assertIn(predicate, condition)
+        capability = blocks["regional_capability_95"]
+        self.assertIn("(github.ref == 'refs/heads/dev-regional-capability-95' || inputs.mode == 'regional-capability-95')", capability)
+        checkout = capability.index("uses: actions/checkout")
+        self.assertIn('test "$CAPABILITY_MODE" = regional-capability-95', capability[:checkout])
+        self.assertIn('test "$GITHUB_REF" = refs/heads/dev-regional-capability-95', capability[:checkout])
+        self.assertIn('test "$CAPABILITY_REVIEW" = true', capability[:checkout])
+
+
 if __name__ == "__main__":
     unittest.main()

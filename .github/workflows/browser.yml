@@ -44,7 +44,7 @@ permissions:
   contents: read
 jobs:
   browser:
-    if: github.event.repository.private == false && (github.event_name != 'workflow_dispatch' || (inputs.mode == 'test' || inputs.mode == ''))
+    if: github.ref != 'refs/heads/dev-regional-capability-95' && github.head_ref != 'dev-regional-capability-95' && inputs.mode != 'regional-capability-95' && (github.event.repository.private == false && (github.event_name != 'workflow_dispatch' || (inputs.mode == 'test' || inputs.mode == '')))
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
@@ -114,7 +114,7 @@ jobs:
 
   stage:
     # Manual, separately approved, log-only. No artifact/cache or deployable bundle.
-    if: github.event.repository.private == false && github.event_name == 'workflow_dispatch' && inputs.mode == 'ephemeral' && github.ref == 'refs/heads/dev-fresh-ephemeral-87' && inputs.ephemeral_review_confirmed == true && inputs.free_storage_confirmed == false
+    if: github.ref != 'refs/heads/dev-regional-capability-95' && github.head_ref != 'dev-regional-capability-95' && inputs.mode != 'regional-capability-95' && (github.event.repository.private == false && github.event_name == 'workflow_dispatch' && inputs.mode == 'ephemeral' && github.ref == 'refs/heads/dev-fresh-ephemeral-87' && inputs.ephemeral_review_confirmed == true && inputs.free_storage_confirmed == false)
     runs-on: ubuntu-24.04
     # #72 sustained ~0.505 MB/s; keep ~45 minutes for generation and review.
     timeout-minutes: 120
@@ -261,7 +261,7 @@ jobs:
 
   regional_metadata_90:
     # Preparation only: dispatch requires separate lead approval. No PBF GET.
-    if: github.event.repository.private == false && github.event_name == 'workflow_dispatch' && inputs.mode == 'regional-metadata-90' && github.ref == 'refs/heads/dev-regional-diagnostic-90'
+    if: github.ref != 'refs/heads/dev-regional-capability-95' && github.head_ref != 'dev-regional-capability-95' && inputs.mode != 'regional-capability-95' && (github.event.repository.private == false && github.event_name == 'workflow_dispatch' && inputs.mode == 'regional-metadata-90' && github.ref == 'refs/heads/dev-regional-diagnostic-90')
     runs-on: ubuntu-24.04
     timeout-minutes: 2
     concurrency:
@@ -295,7 +295,7 @@ jobs:
 
   regional_fixture_93:
     # Manual synthetic fixture ONLY. No provider access, retained artifacts or deploy.
-    if: github.event.repository.private == false && github.event_name == 'workflow_dispatch' && inputs.mode == 'regional-fixture-93' && github.ref == 'refs/heads/dev-regional-fixture-93'
+    if: github.ref != 'refs/heads/dev-regional-capability-95' && github.head_ref != 'dev-regional-capability-95' && inputs.mode != 'regional-capability-95' && (github.event.repository.private == false && github.event_name == 'workflow_dispatch' && inputs.mode == 'regional-fixture-93' && github.ref == 'refs/heads/dev-regional-fixture-93')
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     concurrency:
@@ -346,7 +346,7 @@ jobs:
   regional_capability_95:
     # Capability only. No real release, PBF/provider access, artifact or deploy.
     # Public standard GitHub-hosted runner only; do not spend private minutes.
-    if: github.event.repository.private == false && github.event_name == 'workflow_dispatch' && inputs.mode == 'regional-capability-95'
+    if: github.event.repository.private == false && github.event_name == 'workflow_dispatch' && (github.ref == 'refs/heads/dev-regional-capability-95' || inputs.mode == 'regional-capability-95')
     runs-on: ubuntu-24.04
     timeout-minutes: 26
     concurrency:
@@ -360,10 +360,12 @@ jobs:
           FREE_STORAGE: ${{ inputs.free_storage_confirmed }}
           EPHEMERAL_REVIEW: ${{ inputs.ephemeral_review_confirmed }}
           CAPABILITY_REVIEW: ${{ inputs.capability_review_confirmed }}
+          CAPABILITY_MODE: ${{ inputs.mode }}
         run: |
           set -euo pipefail
           test "$GITHUB_EVENT_NAME" = workflow_dispatch
           test "$GITHUB_REF" = refs/heads/dev-regional-capability-95
+          test "$CAPABILITY_MODE" = regional-capability-95
           test "$GITHUB_RUN_ATTEMPT" = 1
           [[ "$REVIEW_SHA" =~ ^[a-f0-9]{40}$ ]]
           test "$REVIEW_SHA" = "$GITHUB_SHA"
@@ -408,8 +410,14 @@ jobs:
           # uploaded files. Do not retry a failed or timed-out build.
           seconds="$(python -c 'import sys,time; print(max(0,int(float(open(sys.argv[1]).read())+360-time.monotonic())))' "$CAP_ROOT/job-start")"
           test "$seconds" -gt 15
-          timeout --kill-after=3s "$((seconds-10))"s docker build --quiet --no-cache --pull=false \
-            --iidfile "$CAP_ROOT/image-id" tools/regional-container
+          if timeout --kill-after=3s "$((seconds-10))"s docker build --quiet --no-cache --pull=false \
+            --iidfile "$CAP_ROOT/image-id" tools/regional-container; then
+            echo "Dependency build returned successfully; exact image inspection still required."
+          else
+            rc=$?
+            echo "::error::Dependency build failed (exit $rc); daemon build state unknown. No retry or transfer."
+            exit "$rc"
+          fi
           PYTHONPATH=tools python -c 'from regional_real_host import floors; print(floors("."))'
       - name: Network-none live controls with separate supervising process
         run: |
