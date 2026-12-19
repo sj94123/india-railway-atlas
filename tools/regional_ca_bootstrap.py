@@ -127,11 +127,58 @@ def index_record(release, suite, now):
     return int(size), sha
 
 
+def decode_index(compressed):
+    """Decode authenticated XZ streams under the original cumulative limits."""
+    require(0 < len(compressed) <= MAX_INDEX, "xz_compressed_limit")
+    magic = b"\xfd7zXZ\x00"
+    data = bytearray()
+    pos = streams = padding = 0
+    while pos < len(compressed):
+        start = pos
+        tail = compressed[pos:pos + len(magic)]
+        if tail != magic:
+            if magic.startswith(tail):
+                raise ValueError("xz_truncated_header")
+            raise ValueError("xz_trailing_junk" if streams else "xz_invalid_header")
+        decoder = lzma.LZMADecompressor(format=lzma.FORMAT_XZ, memlimit=64 * MIB)
+        expanded_before = len(data)
+        while not decoder.eof:
+            if decoder.needs_input:
+                require(pos < len(compressed), "xz_truncated_stream")
+                end = min(pos + 65536, len(compressed))
+                chunk = compressed[pos:end]
+                pos = end
+            else:
+                chunk = b""
+            try:
+                data.extend(decoder.decompress(chunk, max_length=min(65536, MAX_EXPANDED + 1 - len(data))))
+            except lzma.LZMAError as exc:
+                reason = "xz_memory_limit" if "memory usage limit" in str(exc).lower() else "xz_invalid_stream"
+                raise ValueError(f"{reason} stream={streams + 1} expanded={len(data)}") from exc
+            require(len(data) <= MAX_EXPANDED, "xz_expanded_limit")
+        unused = len(decoder.unused_data)
+        pos -= unused
+        require(pos > start and (pos - start) % 4 == 0, "xz_invalid_consumption")
+        require(decoder.check != lzma.CHECK_NONE and lzma.is_check_supported(decoder.check),
+                "xz_missing_or_unsupported_integrity_check")
+        streams += 1
+        # XZ stream padding is zero bytes, a multiple of four, after a stream only.
+        pad = re.compile(rb"\x00*").match(compressed, pos).end() - pos
+        require(pad % 4 == 0, "xz_invalid_padding")
+        pos += pad
+        padding += pad
+        # Bound log volume even for an index containing many tiny streams.
+        if streams <= 16:
+            print(f"xz stream={streams} eof={decoder.eof} unused={unused} "
+                  f"expanded={len(data) - expanded_before} padding={pad}", flush=True)
+    require(streams > 0 and pos == len(compressed), "xz_incomplete_consumption")
+    print(f"xz complete streams={streams} padding={padding} expanded={len(data)} "
+          f"memlimit={64 * MIB}", flush=True)
+    return data
+
+
 def candidates(compressed):
-    decoder = lzma.LZMADecompressor(format=lzma.FORMAT_XZ, memlimit=64 * MIB)
-    data = decoder.decompress(compressed, max_length=MAX_EXPANDED + 1)
-    require(decoder.eof and not decoder.unused_data and len(data) <= MAX_EXPANDED,
-            "invalid_or_oversized_index")
+    data = decode_index(compressed)
     result = []
     for paragraph in data.decode("utf-8").split("\n\n"):
         if not paragraph.strip():
@@ -183,6 +230,10 @@ def bootstrap(context, work, deadline):
         size, sha = index_record(release.read_bytes(), suite, now)
         index = verify(fetch.get("dists/" + suite + "/" + INDEX, size), size, sha)
         print("signed index:", suite, "sha256:", sha, "bytes:", size, flush=True)
+        if suite == "noble":
+            previous = "2a6a199e1031a5c279cb346646d594993f35b1c03dd4a82aaa0323980dd92451"
+            print("signed noble index matches #98:", sha == previous, flush=True)
+            require(sha == previous, "signed_noble_index_changed_since_98")
         rows.extend(candidates(index))
     version, filename, size, sha = choose(rows)
     data = verify(fetch.get(filename, size), size, sha)

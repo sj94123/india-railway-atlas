@@ -109,5 +109,70 @@ class TrustBootstrap(unittest.TestCase):
         self.assertLess(step.index(bootstrap), step.index("docker build"))
 
 
+class XZControls(unittest.TestCase):
+    def test_single_and_concatenated(self):
+        a, b = lzma.compress(b"abc"), lzma.compress(b"def")
+        self.assertEqual(ca.decode_index(a), b"abc")
+        self.assertEqual(ca.decode_index(a + b), b"abcdef")
+
+    def test_padding_and_empty_stream(self):
+        a, b = lzma.compress(b"abc"), lzma.compress(b"")
+        self.assertEqual(ca.decode_index(a + b"\0" * 8 + b + b"\0" * 4 + a + b"\0" * 12), b"abcabc")
+
+    def test_chunk_boundaries(self):
+        import random
+        raw = random.Random(42).randbytes(140000)
+        self.assertEqual(ca.decode_index(lzma.compress(raw) + lzma.compress(raw)), raw + raw)
+
+    def test_truncation(self):
+        a = lzma.compress(b"abc")
+        for blob in (a[:-1], a + a[:4], a + a[:-12]):
+            with self.assertRaisesRegex(ValueError, "xz_truncated"):
+                ca.decode_index(blob)
+
+    def test_junk_and_unaligned_padding(self):
+        a = lzma.compress(b"abc")
+        for blob in (a + b"junk", a + b"\0" * 4 + b"junk"):
+            with self.assertRaisesRegex(ValueError, "xz_trailing_junk"):
+                ca.decode_index(blob)
+        for pad in (1, 2, 3, 5):
+            for tail in (b"", a):
+                with self.assertRaisesRegex(ValueError, "xz_invalid_padding"):
+                    ca.decode_index(a + b"\0" * pad + tail)
+        with self.assertRaisesRegex(ValueError, "xz_invalid_header"):
+            ca.decode_index(b"\0" * 4 + a)
+
+    def test_integrity_failure_in_second_stream(self):
+        a = lzma.compress(b"abc")
+        b = bytearray(lzma.compress(b"def"))
+        b[-8] ^= 1
+        with self.assertRaisesRegex(ValueError, "xz_invalid_stream"):
+            ca.decode_index(a + b)
+        with self.assertRaisesRegex(ValueError, "xz_missing_or_unsupported_integrity_check"):
+            ca.decode_index(a + lzma.compress(b"def", check=lzma.CHECK_NONE))
+
+    def test_cumulative_expansion_limit(self):
+        a = lzma.compress(b"a" * 32, preset=0)
+        with patch.object(ca, "MAX_EXPANDED", 64):
+            self.assertEqual(ca.decode_index(a + a), b"a" * 64)
+            with self.assertRaisesRegex(ValueError, "xz_expanded_limit"):
+                ca.decode_index(a + a + lzma.compress(b"b"))
+        full = lzma.compress(b"a" * (ca.MAX_EXPANDED + 1), preset=0)
+        with self.assertRaisesRegex(ValueError, "xz_expanded_limit"):
+            ca.decode_index(full)
+
+    def test_decoder_memory_limit(self):
+        blob = lzma.compress(b"a", filters=[{"id": lzma.FILTER_LZMA2, "preset": 0,
+                                              "dict_size": 64 * ca.MIB}])
+        with self.assertRaisesRegex(ValueError, "xz_memory_limit"):
+            ca.decode_index(blob)
+
+    def test_compressed_cap(self):
+        a = lzma.compress(b"abc")
+        with patch.object(ca, "MAX_INDEX", len(a) - 1):
+            with self.assertRaisesRegex(ValueError, "xz_compressed_limit"):
+                ca.decode_index(a)
+
+
 if __name__ == "__main__":
     unittest.main()
