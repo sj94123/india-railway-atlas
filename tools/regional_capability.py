@@ -581,7 +581,7 @@ def supervise_case(case, root, repo, sha, image, job_start):
                     break
                 time.sleep(min(0.1, left(end)))
             if killed_by_watchdog:
-                if proc.wait(timeout=left(cleanup_end)) != -signal.SIGKILL:
+                if proc.wait(timeout=left(end)) != -signal.SIGKILL:
                     raise ValueError("watchdog_exit")
                 result = {"case":case,"status":"passed","watchdogTerminatedLauncher":True,
                           "transferAuthorized":False}
@@ -605,6 +605,7 @@ def supervise_case(case, root, repo, sha, image, job_start):
     except Exception as exc:
         result = {"case":case,"status":"incomplete","stage":"outer_watchdog",**failure(exc)}
     finally:
+        cleanup_end = min(cleanup_end, time.monotonic() + 30)
         try:
             # No Docker calls are possible before the launcher handshake.
             if proc is not None and proc.poll() is None and not (directory / "launcher.json").is_file():
@@ -620,6 +621,7 @@ def supervise_case(case, root, repo, sha, image, job_start):
                     proc.wait(timeout=left(cleanup_end))
                 except Exception as exc:
                     evidence.update(status="incomplete", launcherReapError=failure(exc))
+                    atomic_json(directory / "launcher-cleanup-fault.json", failure(exc))
             if evidence.get("status") != "observed-cleanup":
                 result["status"] = "incomplete"
         except Exception as exc:
