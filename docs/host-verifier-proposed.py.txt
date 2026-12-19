@@ -1,0 +1,228 @@
+"""REVIEW TEXT ONLY: no entrypoint, no invocation, no execution authorization.
+
+Proposed narrow primitive, NOT a launcher or privilege boundary on its own.
+Caller must be an independently reviewed trusted host fixture supervisor;
+never expose these functions to worker, arbitrary CLI, user JSON or stdin.
+No integration, import, sudo invocation, or run is approved.
+"""
+import os
+import re
+import select
+import time
+from contextlib import ExitStack
+
+GIB = 1024 ** 3
+MIB = 1024 ** 2
+CAP = 65536
+DIRECTORY = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+READ = os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK
+PROC = frozenset(("stat", "status", "cgroup", "mountinfo"))
+CG = frozenset(("cgroup.procs", "cgroup.events", "cgroup.type",
+                "memory.max", "memory.swap.max", "pids.max",
+                "memory.events", "memory.peak", "pids.current"))
+CID = re.compile(r"[0-9a-f]{64}")
+NAME = re.compile(r"atlas-capability-[0-9a-f]{32}")
+
+def need(ok, code):
+    if not ok:
+        raise ValueError(code)
+
+def own(stack, fd):
+    stack.callback(os.close, fd)
+    return fd
+
+def check_time(end):
+    need(time.monotonic() < end, "deadline")
+
+def read_fixed(fd, name, allowed, end):
+    need(name in allowed, "read_not_allowlisted")
+    check_time(end)
+    with ExitStack() as s:
+        f = own(s, os.open(name, READ, dir_fd=fd))
+        data = bytearray()
+        while True:
+            check_time(end)
+            chunk = os.read(f, min(4096, CAP + 1 - len(data)))
+            if not chunk:
+                break
+            data.extend(chunk)
+            need(len(data) <= CAP, "read_cap")
+        check_time(end)
+        return data.decode("ascii").strip()
+
+def pairs(text):
+    result = {}
+    for row in text.splitlines():
+        key, value = row.split()
+        need(key not in result, "duplicate_key")
+        result[key] = int(value)
+    return result
+
+def proc_start(stat):
+    fields = stat.rsplit(")", 1)[1].split()
+    return int(fields[19])
+
+def inode(fd):
+    s = os.fstat(fd)
+    return s.st_dev, s.st_ino
+
+def validate_inspect(info, cid, name, image, fixture_source):
+    # info must be obtained directly from a bounded trusted local daemon
+    # request in the host coordinator; not worker-provided or an input file.
+    need(CID.fullmatch(cid) and NAME.fullmatch(name), "job_identity")
+    need(re.fullmatch(r"sha256:[0-9a-f]{64}", image), "image")
+    cfg, hc, state = info["Config"], info["HostConfig"], info["State"]
+    need(info["Id"] == cid and info["Name"] == "/" + name
+         and info["Image"] == image
+         and cfg["Labels"]["atlas.regional.job"] == name
+         and state["Running"] is True and type(state["Pid"]) is int
+         and state["Pid"] > 1, "owned_inspect")
+    need(cfg["User"] == "65532:65532" and hc["NetworkMode"] == "none"
+         and set(info["NetworkSettings"]["Networks"]) == {"none"}
+         and hc["ReadonlyRootfs"] is True and hc["Privileged"] is False
+         and not hc.get("CapAdd") and set(hc["CapDrop"]) == {"ALL"}
+         and any(x in ("no-new-privileges", "no-new-privileges:true")
+                 for x in hc["SecurityOpt"])
+         and hc["Memory"] == 6*GIB and hc["MemorySwap"] == 6*GIB
+         and hc["PidsLimit"] == 128 and hc["ShmSize"] == 16*MIB
+         and hc["RestartPolicy"]["Name"] in ("", "no")
+         and hc["IpcMode"] == "private" and not hc.get("PidMode")
+         and not hc.get("Devices") and not hc.get("DeviceRequests")
+         and not hc.get("Binds") and not hc.get("VolumesFrom")
+         and hc["LogConfig"]["Type"] == "none", "fixture_controls")
+    binds = [m for m in info["Mounts"] if m["Type"] != "tmpfs"]
+    # fixture_source is a fixed host-supervisor-owned immutable tiny directory,
+    # not a user/worker-controlled path. Supervisor must establish this first.
+    need(len(binds) == 1 and binds[0]["Type"] == "bind"
+         and binds[0]["Source"] == fixture_source
+         and binds[0]["Destination"] == "/repo"
+         and binds[0]["RW"] is False, "fixture_bind")
+    return state["Pid"]
+
+def mounts(proc, end):
+    rows = {}
+    for line in read_fixed(proc, "mountinfo", PROC, end).splitlines():
+        before, after = line.split(" - ", 1)
+        a, b = before.split(), after.split()
+        name = re.sub(r"\\([0-7]{3})", lambda m: chr(int(m[1], 8)), a[4])
+        need(name not in rows and name.startswith("/"), "mount_identity")
+        rows[name] = (set(a[5].split(",")), b[0])
+    for path in ("/", "/repo", "/sys", "/sys/fs/cgroup"):
+        need(path in rows and "ro" in rows[path][0], "readonly_mount")
+    for name, (opts, kind) in rows.items():
+        need(("ro" in opts) != ("rw" in opts), "mount_access")
+        if name.startswith("/repo/"):
+            need("ro" in opts, "recursive_repo_readonly")
+        if "rw" not in opts:
+            continue
+        # Deliberately narrower than legacy helper. Unlisted masked proc
+        # entries or Docker-injected files are unsupported, not waived.
+        need((name, kind) in {("/scratch", "tmpfs"), ("/dev", "tmpfs"),
+                             ("/dev/shm", "tmpfs"), ("/proc", "proc"),
+                             ("/dev/pts", "devpts"), ("/dev/mqueue", "mqueue")},
+             "unexpected_writable_mount")
+    need({"rw", "noexec", "nosuid", "nodev"} <= rows["/scratch"][0]
+         and rows["/scratch"][1] == "tmpfs", "scratch_flags")
+    capacities = {}
+    with ExitStack() as s:
+        # Intentional single proc magic link to the already-bound PID's root;
+        # after this, only fixed path components, with O_NOFOLLOW.
+        root = own(s, os.open("root", os.O_RDONLY | os.O_DIRECTORY |
+                             os.O_CLOEXEC, dir_fd=proc))
+        dev = own(s, os.open("dev", DIRECTORY, dir_fd=root))
+        for name, parent, leaf, limit in (
+            ("/scratch", root, "scratch", 2*GIB),
+            ("/dev", root, "dev", 64*MIB),
+            ("/dev/shm", dev, "shm", 16*MIB)):
+            check_time(end)
+            need(rows[name][1] == "tmpfs", "tmpfs_kind")
+            fd = own(s, os.open(leaf, DIRECTORY, dir_fd=parent))
+            v = os.fstatvfs(fd)
+            n = v.f_frsize * v.f_blocks
+            need(0 < n <= limit, "tmpfs_capacity")
+            capacities[name] = n
+    return capacities
+
+def sample(cg, end):
+    for name, value in (("memory.max", str(6*GIB)),
+                        ("memory.swap.max", "0"), ("pids.max", "128"),
+                        ("cgroup.type", "domain")):
+        need(read_fixed(cg, name, CG, end) == value, "cgroup_controls")
+    ev = pairs(read_fixed(cg, "memory.events", CG, end))
+    need(ev["oom"] == 0 and ev["oom_kill"] == 0, "oom")
+    return {"memoryPeak": int(read_fixed(cg, "memory.peak", CG, end)),
+            "pidsCurrent": int(read_fixed(cg, "pids.current", CG, end))}
+
+def bind(stack, info, cid, name, image, fixture_source, expected_ticks, end):
+    """Pin exact proc and cgroup descriptors before any fixture release."""
+    pid = validate_inspect(info, cid, name, image, fixture_source)
+    check_time(end)
+    # Deliberately accept only standard systemd Docker scope, no fallback.
+    # Coordinator must independently establish the host unified cgroup2 mount
+    # and initial runner namespace; unsupported layout => no release.
+    base = own(stack, os.open("/sys/fs/cgroup", DIRECTORY))
+    parent = own(stack, os.open("system.slice", DIRECTORY, dir_fd=base))
+    leaf = "docker-" + cid + ".scope"
+    cg = own(stack, os.open(leaf, DIRECTORY, dir_fd=parent))
+    procbase = own(stack, os.open("/proc", DIRECTORY))
+    proc = own(stack, os.open(str(pid), DIRECTORY, dir_fd=procbase))
+    pidfd = own(stack, os.pidfd_open(pid, 0))
+    poll = select.poll()
+    poll.register(pidfd, select.POLLIN)
+    def live():
+        check_time(end)
+        need(not poll.poll(0), "pid_exited")
+        need(proc_start(read_fixed(proc, "stat", PROC, end)) == expected_ticks,
+             "pid_reuse")
+        need(read_fixed(proc, "cgroup", PROC, end) ==
+             "0::/system.slice/" + leaf, "exact_cgroup")
+        need(str(pid) in read_fixed(cg, "cgroup.procs", CG, end).split(),
+             "cgroup_membership")
+        # Reject a renamed/replaced directory before acquiring the kill fd.
+        with ExitStack() as s:
+            now = own(s, os.open(leaf, DIRECTORY, dir_fd=parent))
+            need(inode(now) == inode(cg), "cgroup_replaced")
+    live()
+    status = dict(row.split(":", 1) for row in
+                  read_fixed(proc, "status", PROC, end).splitlines() if ":" in row)
+    need(status["Uid"].split() == ["65532"] * 4
+         and status["NoNewPrivs"].strip() == "1"
+         and all(int(status[k], 16) == 0 for k in
+                 ("CapEff", "CapPrm", "CapInh", "CapAmb")), "worker_privileges")
+    evidence = {"mountCapacities": mounts(proc, end), "sample": sample(cg, end)}
+    live()
+    # ONLY write-capable descriptor in this proposal. Never reopen by path
+    # after binding; never target parent/root or an arbitrary PID.
+    kill = own(stack, os.open("cgroup.kill", os.O_WRONLY | os.O_NOFOLLOW |
+                              os.O_CLOEXEC | os.O_NONBLOCK, dir_fd=cg))
+    live()
+    return (parent, leaf, cg, kill, evidence)
+
+def watchdog(bound, cutoff, cleanup_end):
+    """Proposed independent process body, armed before fixture continuation.
+
+    No Docker calls or worker messages. Caller must separately prove that
+    this process is independent and ready before releasing the tiny fixture.
+    No success claim if kernel calls/scheduling block or evidence is missing.
+    """
+    parent, leaf, cg, kill, evidence = bound
+    need(0 < cleanup_end-cutoff <= 15, "cleanup_window")
+    need(0 < cutoff-time.monotonic() <= 5, "fixture_window")
+    while time.monotonic() < cutoff:
+        time.sleep(min(0.02, max(0, cutoff-time.monotonic())))
+    check_time(cleanup_end)
+    with ExitStack() as s:
+        now = own(s, os.open(leaf, DIRECTORY, dir_fd=parent))
+        need(inode(now) == inode(cg), "cgroup_replaced_at_kill")
+        # One exact byte, one owned cgroup, descriptor bound before release.
+        need(os.write(kill, b"1") == 1, "kill_write")
+    killed_at = time.monotonic()
+    while True:
+        check_time(cleanup_end)
+        ev = pairs(read_fixed(cg, "cgroup.events", CG, cleanup_end))
+        if ev["populated"] == 0:
+            break
+        time.sleep(0.02)
+    return {"kernelPopulationZero": True, "killDelaySeconds": killed_at-cutoff,
+            "status": "kernel_observation_only", "transferAuthorized": False,
+            "qualifiedCases": 0, "automaticRoutingCredit": 0}
