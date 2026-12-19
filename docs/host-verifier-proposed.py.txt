@@ -188,7 +188,9 @@ def bind(stack, info, cid, name, image, fixture_source, expected_ticks, end):
     need(status["Uid"].split() == ["65532"] * 4
          and status["NoNewPrivs"].strip() == "1"
          and all(int(status[k], 16) == 0 for k in
-                 ("CapEff", "CapPrm", "CapInh", "CapAmb")), "worker_privileges")
+                 ("CapEff", "CapPrm", "CapInh", "CapAmb", "CapBnd"))
+         and status["Gid"].split() == ["65532"] * 4
+         and status["Seccomp"].strip() == "2", "worker_privileges")
     evidence = {"mountCapacities": mounts(proc, end), "sample": sample(cg, end)}
     live()
     # ONLY write-capable descriptor in this proposal. Never reopen by path
@@ -210,19 +212,41 @@ def watchdog(bound, cutoff, cleanup_end):
     need(0 < cutoff-time.monotonic() <= 5, "fixture_window")
     while time.monotonic() < cutoff:
         time.sleep(min(0.02, max(0, cutoff-time.monotonic())))
-    check_time(cleanup_end)
-    with ExitStack() as s:
-        now = own(s, os.open(leaf, DIRECTORY, dir_fd=parent))
-        need(inode(now) == inode(cg), "cgroup_replaced_at_kill")
-        # One exact byte, one owned cgroup, descriptor bound before release.
-        need(os.write(kill, b"1") == 1, "kill_write")
+    # A late wake is evidence of failure, never a reason to omit a safely
+    # identity-bound kill attempt. No path recovery or replacement target.
+    result = {"status": "incomplete", "deadlineMissed": False,
+              "scopeInode": inode(cg), "killAttempted": False,
+              "killWriteAcknowledged": False, "kernelPopulationZero": False,
+              "daemonRemovalVerified": False, "transferAuthorized": False,
+              "qualifiedCases": 0, "automaticRoutingCredit": 0}
+    result["deadlineMissed"] = time.monotonic() >= cleanup_end
+    try:
+        with ExitStack() as s:
+            now = own(s, os.open(leaf, DIRECTORY, dir_fd=parent))
+            need(inode(now) == inode(cg), "cgroup_replaced_at_kill")
+            result["killAttempted"] = True
+            need(os.write(kill, b"1") == 1, "kill_write")
+            result["killWriteAcknowledged"] = True
+    except (OSError, ValueError):
+        result["failure"] = "scope_or_kill_unresolved"
+        return result
     killed_at = time.monotonic()
-    while True:
-        check_time(cleanup_end)
-        ev = pairs(read_fixed(cg, "cgroup.events", CG, cleanup_end))
-        if ev["populated"] == 0:
-            break
-        time.sleep(0.02)
-    return {"kernelPopulationZero": True, "killDelaySeconds": killed_at-cutoff,
-            "status": "kernel_observation_only", "transferAuthorized": False,
-            "qualifiedCases": 0, "automaticRoutingCredit": 0}
+    result["killDelaySeconds"] = killed_at-cutoff
+    result["deadlineMissed"] |= killed_at >= cleanup_end
+    if result["deadlineMissed"]:
+        result["failure"] = "cleanup_deadline"
+        return result
+    try:
+        while True:
+            check_time(cleanup_end)
+            ev = pairs(read_fixed(cg, "cgroup.events", CG, cleanup_end))
+            if ev["populated"] == 0:
+                result["kernelPopulationZero"] = True
+                break
+            time.sleep(0.02)
+    except (OSError, ValueError, KeyError):
+        result["failure"] = "population_observation_unresolved"
+        result["deadlineMissed"] |= time.monotonic() >= cleanup_end
+        return result
+    result["status"] = "kernel_observation_only"
+    return result
