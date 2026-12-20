@@ -123,3 +123,42 @@ module.exports={verify,checkoutInventory,reviewedLiveIntegration};
 // Offline assertions below are review evidence, not a runnable automatic entry point.
 
 /* Offline model checks executed in isolated JS before commit: valid complete pass; wrong host; redirect; stale SHA; missing tile; oversized body; deadline; wrong digest; wrong MIME; gzip; short body; alias drift; budget too small; non-preview target; traversal allowlist; duplicate path. The digest fixture is a fake; Node SHA256/HTTPS, checkout, metadata adapter, deadline/transport cancellation and real deployment not executed. */
+
+/* Reproducible offline Node test entry point, explicitly invoked only; fake transport,
+ * real SHA256 and close accounting. No network or checkout access in offlineFixtures.
+ * Example after separate review: node -e "require('./docs/preview-integrity-review.cjs').offlineFixtures().then(console.log,e=>{console.error(e);process.exitCode=1})"
+ * This Node variant has NOT been executed in this run. */
+async function offlineFixtures(){
+ const assert=require('node:assert/strict');
+ const body=new Uint8Array([1,2]),hash=crypto.createHash('sha256').update(body).digest('hex');
+ const expected={id:'dpl_fixture',origin:'https://india-railway-atlas-test123-strata-7e6b.vercel.app',sha:'fixture',ref:'fixture',project:'fixture',productionAliases:[['prod','dpl_old']]};
+ const inv=[{path:'index.html',size:2,hash},{path:'data/1_2.json',size:2,hash}];let passed=[];
+ async function trial(name,mutate,pattern){
+  let clock=0,calls=0,closed=0;
+  const config={expected,inventory:inv,core:['index.html'],now:()=>clock,limits:{bytes:8,requests:4,ms:100,perRequestMs:20},readMetadata:async()=>({...expected,state:'READY',target:null}),digest:sha256,request:async url=>{calls++;return {url,status:200,mime:url.endsWith('.html')?'text/html':'application/json',length:2,body:[body],close(){closed++}}}};
+  const original=config.request;
+  const alter=fn=>{config.request=async u=>fn(await original(u),u)};
+  mutate(config,alter,()=>{clock=101});
+  if(pattern)await assert.rejects(()=>verify(config),pattern);
+  else{const result=await verify(config);assert.equal(result.requests,4);assert.equal(result.identityBytes,8);}
+  assert.equal(closed,calls);assert.ok(calls<=4);passed.push(name);
+ }
+ await trial('valid complete pass',()=>{});
+ await trial('wrong host',(c,a)=>a(x=>({...x,url:'https://wrong.example'})),/wrong response origin/);
+ await trial('redirect',(c,a)=>a(x=>({...x,status:302,location:'https://wrong.example'})),/non-200/);
+ await trial('stale SHA',c=>{c.readMetadata=async()=>({...expected,sha:'old',state:'READY',target:null})},/identity/);
+ await trial('missing tile',(c,a)=>a((x,u)=>u.endsWith('.json')?{...x,status:404}:x),/non-200/);
+ await trial('oversized body',(c,a)=>a(x=>({...x,body:[new Uint8Array([1,2,3])]})),/body byte cap/);
+ await trial('deadline',(c,a,t)=>a(x=>{t();return x}),/deadline/);
+ await trial('wrong digest',(c,a)=>a(x=>({...x,body:[new Uint8Array([2,2])]})),/size\/hash/);
+ await trial('wrong MIME',(c,a)=>a(x=>({...x,mime:'text/plain'})),/wrong MIME/);
+ await trial('gzip',(c,a)=>a(x=>({...x,encoding:'gzip'})),/compressed/);
+ await trial('short body',(c,a)=>a(x=>({...x,body:[new Uint8Array([1])]})),/size\/hash/);
+ await trial('alias drift',c=>{c.readMetadata=async phase=>({...expected,state:'READY',target:null,productionAliases:phase==='after'?[]:expected.productionAliases})},/alias mismatch/);
+ await trial('budget too small',c=>{c.limits.bytes=7},/budget/);
+ await trial('non-preview target',c=>{c.readMetadata=async()=>({...expected,state:'READY',target:'production'})},/identity/);
+ await trial('traversal allowlist',c=>{c.inventory=[...inv,{path:'data/../index.html',size:1,hash}]},/invalid inventory/);
+ await trial('duplicate path',c=>{c.inventory=[...inv,inv[0]]},/duplicate inventory/);
+ return passed;
+}
+module.exports.offlineFixtures=offlineFixtures;
