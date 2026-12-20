@@ -20,7 +20,7 @@ on:
     inputs:
       mode:
         type: choice
-        options: [test, stage, source-evidence, pbf-fixture, existing-data-browser]
+        options: [test, stage, source-evidence, pbf-fixture, existing-data-browser, offline-inventory]
         default: test
       source_name:
         description: 'Exact dated Geofabrik India PBF filename (stage/source-evidence)'
@@ -39,6 +39,13 @@ on:
         default: false
       candidate_sha:
         description: 'Exact reviewed candidate commit for selected mode'
+        type: string
+      inventory_review_confirmed:
+        description: 'Owner and lead approve exact offline inventory workflow SHA, $0/no storage'
+        type: boolean
+        default: false
+      inventory_workflow_sha:
+        description: 'Exact independently reviewed dispatch commit SHA'
         type: string
 permissions:
   contents: read
@@ -494,3 +501,90 @@ jobs:
       - name: Report final free disk
         if: always()
         run: df -h "$RUNNER_TEMP"
+
+  offline_inventory:
+    if: github.event.repository.private == false && github.event_name == 'workflow_dispatch' && inputs.mode == 'offline-inventory' && github.ref == 'refs/heads/dev-preview-integrity-review'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    concurrency:
+      group: railway-candidate-staging
+      cancel-in-progress: false
+    permissions:
+      contents: read
+    steps:
+      - name: Exact reviewed scope guard
+        env:
+          APPROVED: ${{ inputs.inventory_review_confirmed }}
+          WORKFLOW_SHA: ${{ inputs.inventory_workflow_sha }}
+          CANDIDATE: ${{ inputs.candidate_sha }}
+          SOURCE: ${{ inputs.source_name }}
+          STORAGE: ${{ inputs.free_storage_confirmed }}
+          STAGE: ${{ inputs.stage_review_confirmed }}
+          BROWSER: ${{ inputs.browser_review_confirmed }}
+        run: |
+          set -euo pipefail
+          test "$GITHUB_REPOSITORY" = sj94123/india-railway-atlas
+          test "$GITHUB_EVENT_NAME" = workflow_dispatch
+          test "$GITHUB_REF" = refs/heads/dev-preview-integrity-review
+          test "$GITHUB_RUN_ATTEMPT" = 1
+          test "$APPROVED" = true
+          [[ "$WORKFLOW_SHA" =~ ^[a-f0-9]{40}$ ]]
+          test "$WORKFLOW_SHA" = "$GITHUB_SHA"
+          test "$CANDIDATE" = 161908b2346985774caebe7f9bec53f12935f782
+          test -z "$SOURCE"
+          test "$STORAGE:$STAGE:$BROWSER" = false:false:false
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: 161908b2346985774caebe7f9bec53f12935f782
+          path: candidate
+          persist-credentials: false
+          fetch-depth: 1
+          submodules: false
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: 2e2f588d26767e8f82dcf5fde6c82626dbc2451c
+          path: harness
+          persist-credentials: false
+          fetch-depth: 1
+          submodules: false
+      - name: Offline inventory only
+        timeout-minutes: 2
+        run: |
+          set -euo pipefail
+          umask 077
+          c="$GITHUB_WORKSPACE/candidate"
+          h="$GITHUB_WORKSPACE/harness"
+          test "$(git -C "$c" rev-parse HEAD)" = 161908b2346985774caebe7f9bec53f12935f782
+          test "$(git -C "$c" rev-parse 'HEAD^{tree}')" = 87e192057d81ce2a599ff9da6fa63e2714680266
+          test "$(git -C "$h" rev-parse HEAD)" = 2e2f588d26767e8f82dcf5fde6c82626dbc2451c
+          test "$(git -C "$h" hash-object docs/preview-integrity-review.cjs)" = 82ccf14f29ee0cd69f0c65547c5443e6a07154b7
+          for root in "$c" "$h"; do
+            if git -C "$root" symbolic-ref -q HEAD >/dev/null; then exit 1; fi
+            test -z "$(git -C "$root" status --porcelain=v1 --untracked-files=all --ignored)"
+            keys="$(git -C "$root" config --local --name-only --list)"
+            if grep -Eiq '(extraheader|credential|insteadof|include)' <<<"$keys"; then exit 1; fi
+          done
+          tmp="$(mktemp -d "$RUNNER_TEMP/inventory.XXXXXXXX")"
+          trap 'rm -f "$tmp/log"; rmdir "$tmp"' EXIT
+          node_bin="$(command -v node)"
+          (ulimit -f 128
+           timeout --kill-after=5s 85s env -i PATH=/usr/bin:/bin HOME="$tmp" GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null "$node_bin" --max-old-space-size=192 - "$c" "$h" <<'NODE'
+          const crypto=require('node:crypto'), path=require('node:path');
+          if(process.versions.node.split('.')[0]!=='22')throw Error('reviewed Node major unavailable');
+          const [c,h]=process.argv.slice(2);
+          const {checkoutInventory}=require(path.join(h,'docs/preview-integrity-review.cjs'));
+          const rows=checkoutInventory(c).sort((a,b)=>a.path<b.path?-1:a.path>b.path?1:0);
+          if(rows.length!==314||rows.reduce((n,x)=>n+x.size,0)!==55230921)throw Error('inventory mismatch');
+          const body=rows.map(x=>JSON.stringify([x.path,x.blob,x.size,x.hash])).join('\n')+'\n';
+          if(Buffer.byteLength(body)>100000)throw Error('log body limit');
+          const digest=crypto.createHash('sha256').update(body).digest('hex');
+          process.stdout.write(body+'INVENTORY_OK 314 55230921 '+digest+'\n');
+          NODE
+          ) >"$tmp/log" 2>&1
+          test "$(wc -c <"$tmp/log")" -lt 131072
+          test "$(wc -l <"$tmp/log")" -eq 315
+          tail -n 1 "$tmp/log" | grep -Ex 'INVENTORY_OK 314 55230921 [a-f0-9]{64}' >/dev/null
+          for root in "$c" "$h"; do
+            test -z "$(git -C "$root" status --porcelain=v1 --untracked-files=all --ignored)"
+          done
+          cat "$tmp/log"
